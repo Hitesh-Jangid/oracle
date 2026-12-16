@@ -673,9 +673,11 @@ def save_counters(s, stats, **extra):
         c["total_" + k] = c.get("total_" + k, 0) + stats[k]
     if stats["last_error"]:
         c["last_error"] = stats["last_error"]
-    try:
-        with open(os.path.join(s["data_dir"], "counters.json"), "w", encoding="utf-8") as f:
+    try:  # write to a temp file, then swap, so a crash never leaves a half-written file
+        path = os.path.join(s["data_dir"], "counters.json")
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
             json.dump(c, f, indent=2)
+        os.replace(path + ".tmp", path)
     except OSError as e:
         log.warning("Could not save counters: %s", e)
     return c

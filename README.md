@@ -128,6 +128,27 @@ and look at its **Summary** page. It shows a small table like this:
 The run log never prints your OCIDs, fingerprint, region, IP or private key. GitHub
 hides them as `***`, because this repo's logs are public.
 
+## It keeps going on its own
+
+Three things keep it running without you:
+
+- **The 5-minute timer** on each account's workflow. GitHub's timer is sometimes
+  late, and on some new repos it takes hours to start.
+- **A self-restart:** at the end of each run, if GitHub's timer hasn't fired in
+  the last 15 minutes, the run starts the next one itself about 5 minutes later.
+  When the timer works again, this stops on its own, so runs never double up.
+- **The watchdog** (`watchdog.yml`, every hour) checks both accounts. It starts a
+  run for any account that hasn't had one in 20 minutes, and switches an account
+  back on if GitHub paused it for inactivity. It leaves alone an account that
+  switched itself off because its server exists. If the repo has had no commit
+  for 45 days, it makes one tiny "keep-alive" commit, because GitHub pauses
+  timers in public repos after 60 quiet days. Once both servers exist, it
+  switches itself off.
+
+A failed run never switches anything off. Only a created server does, and only
+for its own account. Each account's runs queue one at a time, every run has a
+time limit so nothing can hang, and the counters are saved even when a run fails.
+
 ## Log in to your server
 
 When a server is created you get the alert (if set up), the run's Summary says
@@ -220,7 +241,7 @@ Status is also in `a1-claim-data/state.json` and `a1-claim-data/claim.log`.
 | `Secret OCI_KEY_1 is missing` or `is not a private key` | Paste the whole `.pem` private key (with the BEGIN and END lines) into that secret. |
 | `OCI_CONFIG_1 has no 'tenancy=' line` | Copy the Configuration file preview again so each setting is on its own line. |
 | A run is marked failed (red) | That account has a settings problem. It keeps retrying every 5 minutes, and the alert repeats about once an hour, until you fix the secret the log names. GitHub also emails you about failed runs. |
-| Scheduled runs stopped after weeks | GitHub pauses schedules in public repos after 60 days with no commits. Re-enable it. |
+| Scheduled runs stopped after weeks | The watchdog handles this. If the watchdog itself was paused, open Actions > watchdog > Enable workflow. |
 
 ## Settings you can change (`settings.ini`)
 

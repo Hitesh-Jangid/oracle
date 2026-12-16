@@ -34,7 +34,7 @@ concurrency:
 jobs:
   claim:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 12
     env:
       ACCOUNT: "Account 2"
     steps:
@@ -92,6 +92,7 @@ jobs:
 
       - name: Try to create Account 2's server
         id: claim
+        timeout-minutes: 6
         env:
           A1_LABEL: Account 2
           A1_SSH_KEY_FILE: ~/.ssh/id.pub
@@ -148,3 +149,27 @@ jobs:
         run: |
           echo "::error title=$ACCOUNT needs a fix::See the summary and log above. It keeps retrying every 5 minutes until fixed."
           exit 1
+
+      # GitHub's 5-minute timer is sometimes late or doesn't start at all. If no
+      # timed run has happened in the last 15 minutes, this run starts the next one
+      # itself about 5 minutes from now, so trying never stops. When the timer
+      # works again, this step sees that and does nothing.
+      - name: Start the next run if GitHub's timer is late
+        if: always() && steps.claim.outputs.claimed != 'true' && inputs.check_only != true
+        timeout-minutes: 6
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          WF="repos/$REPO/actions/workflows/claim-account2.yml"
+          last=$(gh api "$WF/runs?event=schedule&per_page=1" --jq '.workflow_runs[0].created_at // ""' || echo "")
+          if [ -n "$last" ] && [ $(( $(date -u +%s) - $(date -u -d "$last" +%s) )) -lt 900 ]; then
+            echo "GitHub's timer is working (last timed run $last). Nothing to do."
+            exit 0
+          fi
+          echo "No timed run in the last 15 minutes, so this run will start the next one."
+          sleep $(( 220 + RANDOM % 40 ))
+          state=$(gh api "$WF" --jq .state || echo "")
+          if [ "$state" != "active" ]; then echo "Workflow is $state, so not starting another run."; exit 0; fi
+          gh api -X POST "$WF/dispatches" -f ref="${{ github.ref_name }}" -F 'inputs[check_only]=false' \
+            && echo "Next run started." || echo "::warning::Could not start the next run; the timer or the watchdog will."
