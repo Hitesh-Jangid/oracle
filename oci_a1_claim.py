@@ -135,6 +135,9 @@ def load_settings(path):
         "jitter": float(get("retry", "jitter", "0.25") or 0.25),
         "gap": float(get("retry", "seconds_between_attempts", "5") or 5),
         "max_backoff": float(get("retry", "max_backoff_seconds", "900") or 900),
+        "ratelimit_wait": float(get("retry", "rate_limit_wait_seconds", "480") or 480),
+        "key_bucket": get("general", "key_bucket", "a1-claim-keys"),
+        "ssh_private_key_file": os.path.expanduser(os.environ.get("A1_SSH_PRIVATE_KEY_FILE", "")),
         "tg_token": get("alert", "telegram_bot_token"),
         "tg_chat": get("alert", "telegram_chat_id"),
         "ntfy_topic": get("alert", "ntfy_topic"),
@@ -257,6 +260,7 @@ class Oci:
         self.compute = oci.core.ComputeClient(self.cfg, timeout=timeout)
         self.network = oci.core.VirtualNetworkClient(self.cfg, timeout=timeout)
         self.storage = oci.core.BlockstorageClient(self.cfg, timeout=timeout)
+        self.objects = oci.object_storage.ObjectStorageClient(self.cfg, timeout=timeout)
         self.tenancy = self.cfg["tenancy"]
         self.region = self.cfg["region"]
         gha_mask(self.cfg.get("user"), self.cfg.get("tenancy"), self.cfg.get("fingerprint"))
@@ -473,11 +477,49 @@ def prepare(o, s, check=False):
     return plan
 
 
+def save_locked_ssh_key(o, s, inst):
+    """Lock the SSH key this run made with the Oracle API key, keep a copy next to
+    the logs (the workflow uploads it as a run artifact) and in a private bucket
+    in the user's own Oracle account (Always Free Object Storage), so it doesn't
+    expire. Returns where it was saved, in words."""
+    src = s["ssh_private_key_file"]
+    if not src or not os.path.exists(src):
+        return "nowhere (no key file found)"
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import key_box
+        out = os.path.join(s["data_dir"], "oracle-ssh-key.locked")
+        key_box.lock(src, o.cfg["key_file"], out)
+    except Exception as e:
+        log.warning("Could not lock the SSH key: %s", e)
+        return "nowhere (locking failed; see the log)"
+    places = ["in this run's Artifacts"]
+    name = f"{(inst.display_name or 'free-arm')}-{time.strftime('%Y%m%d-%H%M', time.gmtime())}-ssh-key.locked"
+    try:
+        ns = o.objects.get_namespace().data
+        try:
+            o.objects.create_bucket(ns, oci.object_storage.models.CreateBucketDetails(
+                name=s["key_bucket"], compartment_id=o.tenancy, public_access_type="NoPublicAccess"))
+        except oci.exceptions.ServiceError as e:
+            if e.status != 409:  # 409 = bucket already exists
+                raise
+        with open(out, "rb") as f:
+            o.objects.put_object(ns, s["key_bucket"], name, f.read())
+        places.append(f"in your Oracle account (Storage > Buckets > {s['key_bucket']} > {name})")
+        log.info("Locked SSH key saved in bucket %s as %s.", s["key_bucket"], name)
+    except Exception as e:
+        log.warning("Could not save the locked SSH key in Oracle Object Storage: %s", e)
+    return " and ".join(places)
+
+
 # ------------------------------------------------------------------ claiming --
 
 def report_existing(o, s, plan, insts, newly_created):
     i = insts[0]
     ip = public_ip(o, plan["compartment"], i.id)
+    for _ in range(6 if newly_created and not ip else 0):  # the IP can lag RUNNING a little
+        time.sleep(10)
+        ip = public_ip(o, plan["compartment"], i.id)
     gha_mask(ip, i.id)
     cfg = i.shape_config
     size = f"{cfg.ocpus:g} OCPU / {cfg.memory_in_gbs:g} GB" if cfg else "?"
@@ -485,8 +527,9 @@ def report_existing(o, s, plan, insts, newly_created):
             f"AD: {ad_short(i.availability_domain)}\nPublic IP: {ip or 'not assigned yet'}\n"
             f"SSH: ssh ubuntu@{ip or '<ip>'}\nInstance OCID: {i.id}")
     if newly_created and os.environ.get("MADE_SSH_KEY") == "yes":
-        body += ("\nSSH key: this run made it. Download the locked key from the run's Artifacts and "
-                 "unlock it with your Oracle API key (see the README).")
+        where = save_locked_ssh_key(o, s, i)
+        body += ("\nSSH key: made for you and saved locked " + where +
+                 ". Unlock it with your Oracle API key (see the README).")
     log.info("A1 instance %s:\n%s", "CREATED" if newly_created else "already exists", body)
     write_state(s, claimed=True, created_now=bool(newly_created), instance_id=i.id, public_ip=ip, size=size)
     gha_note("notice", f"Server {'created' if newly_created else 'already exists'}: {size}, "
@@ -619,9 +662,11 @@ def load_counters(s):
         return {}
 
 
-def save_counters(s, stats):
+def save_counters(s, stats, **extra):
     """Running totals across runs. Holds counts and times only, nothing private."""
     c = load_counters(s)
+    c.pop("cooldown_until", None)
+    c.update(extra)
     now = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
     c.setdefault("first_attempt", now)
     c["last_run"] = now
@@ -682,6 +727,15 @@ def new_stats():
 
 def run(s, once=False, check=False, duration_min=0.0):
     o = Oci(s)
+    if once and not check:
+        until = load_counters(s).get("cooldown_until", 0)
+        if time.time() < until:
+            mins = (until - time.time()) / 60
+            log.info("Oracle asked to slow down on an earlier run. Waiting about %.0f more minutes "
+                     "before asking again, so the account isn't blocked.", mins)
+            gha_note("notice", f"Pausing about {mins:.0f} min after a rate limit, then trying again.")
+            write_summary(s, "trying", new_stats(), load_counters(s), o.region)
+            return 0
     plan = prepare(o, s, check=check)
     if check:
         insts = existing_a1(o, plan["compartment"])
@@ -727,7 +781,8 @@ def run(s, once=False, check=False, duration_min=0.0):
                     running_hours=round((time.time() - started) / 3600, 2))
 
         if result == "ratelimited":
-            backoff = min(s["max_backoff"], max(120.0, backoff * 2 or 120.0))
+            backoff = min(max(s["max_backoff"], s["ratelimit_wait"]),
+                          max(s["ratelimit_wait"], backoff * 2 or s["ratelimit_wait"]))
             wait = backoff
         elif result == "error":
             wait = min(s["max_backoff"], max(s["interval"], backoff or s["interval"]) * 1.5)
@@ -742,7 +797,10 @@ def run(s, once=False, check=False, duration_min=0.0):
             # One pass only, or the time budget is used up, or Oracle asked us to slow
             # down: end this run and let the next scheduled run carry on.
             if budget <= 0 or result == "ratelimited" or elapsed + wait > budget:
-                totals = save_counters(s, stats)
+                extra = {}
+                if result == "ratelimited":
+                    extra["cooldown_until"] = time.time() + s["ratelimit_wait"] * random.uniform(0.88, 1.12)
+                totals = save_counters(s, stats, **extra)
                 log.info("Run finished (%s): %d attempts this run, %s in total.", result,
                          stats["attempts"], totals.get("total_attempts"))
                 write_summary(s, "trying", stats, totals, o.region)

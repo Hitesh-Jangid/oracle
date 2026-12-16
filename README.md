@@ -99,7 +99,8 @@ and `OCI_KEY_1` there, and disables `claim-account2` in their copy.
    setting to fix.
 3. Then click **Run workflow** again on each, without the tick. From now on both
    run by themselves every 5 minutes (GitHub sometimes starts scheduled jobs a
-   few minutes late). Each run keeps trying for about 3 minutes.
+   few minutes late). Each run asks Oracle once. If Oracle says "too many
+   requests", the next runs pause for about 8 minutes so the account isn't blocked.
 
 ## How to tell it's working
 
@@ -134,23 +135,27 @@ When a server is created you get the alert (if set up), the run's Summary says
 is in the alert and in the Oracle console (**Compute > Instances**).
 
 - **If you added `SSH_PUBLIC_KEY_N`:** `ssh -i ~/.ssh/id_ed25519 ubuntu@<public-ip>`
-- **If you didn't:** the run that created the server made an SSH key and saved
-  it, locked, under **Artifacts** at the bottom of that run's page
-  (`oracle-ssh-key-accountN`). It is locked with your Oracle API key, so only
-  your `.pem` can open it, which is why it's safe in a public repo. Download and
-  unzip it next to this repo's `key_box.py`, then:
+- **If you didn't:** the run that created the server made an SSH key for you
+  and saved two locked copies:
+  - in your **Oracle account**: **Storage > Buckets > a1-claim-keys** (a private
+    bucket, kept until you delete it; tiny, inside the free 20 GB), and
+  - under **Artifacts** at the bottom of that run's page (`oracle-ssh-key-accountN`,
+    kept 90 days).
+
+  Both are locked with your Oracle API key, so only your `.pem` can open them.
+  That is why they're safe even though this repo is public. Download either one
+  next to this repo's `key_box.py` (unzip the artifact first), then:
 
   ```bash
   python3 -m pip install cryptography
-  python3 key_box.py unlock oracle-ssh-key-account1.locked path/to/your-oracle-key.pem > oracle_ssh_key
+  python3 key_box.py unlock the-file-you-downloaded.locked path/to/your-oracle-key.pem > oracle_ssh_key
   chmod 600 oracle_ssh_key
   ssh -i oracle_ssh_key ubuntu@<public-ip>
   ```
 
-  GitHub keeps it for **90 days**, so download it as soon as you get the alert.
-  Oracle has no way to add a new key to a server you can't log in to, so a lost
-  key means deleting and re-creating the server. To avoid that risk, add
-  `SSH_PUBLIC_KEY_N` before the server is created.
+  On Windows use `python` instead of `python3`, and skip the `chmod` line.
+  Keep `oracle_ssh_key` private. Oracle can't add a new key to a server you
+  can't log in to, so don't delete the bucket copy until you've saved the key.
 - Keep the server in use. Oracle can reclaim an Always Free instance that stays
   idle for 7 days (CPU, network and memory all under 20%).
 
@@ -169,7 +174,7 @@ Anyone who guesses the topic can read it, so make it hard to guess.
 To test alerts on your own computer: fill the alert lines in `settings.ini`
 and run `python3 oci_a1_claim.py --test-alert`. (Don't commit them to a public repo.)
 
-## Option B: an always-on Linux machine (tries every ~60 s)
+## Option B: an always-on Linux machine (tries every 3 to 4 minutes)
 
 Faster than GitHub's 5 minutes, but it needs a Linux machine that stays on
 (for example a free AMD micro instance you already have in Oracle). Run only
@@ -224,7 +229,9 @@ Status is also in `a1-claim-data/state.json` and `a1-claim-data/claim.log`.
   lowers it automatically if other disks already use part of the 200 GB.
 - `image_os_version = 24.04`: each run looks up the newest Canonical Ubuntu 24.04
   aarch64 image in that account's own region, so no image OCID is hard-coded.
-- `interval_seconds = 60` is the pause between passes on Option B.
+- `interval_seconds = 210` (about 3 to 4 minutes with the random extra) is the
+  pause between tries on Option B. `rate_limit_wait_seconds = 480` (about 7 to 9
+  minutes) is the pause after "too many requests", on both options.
 
 ---
 
@@ -233,7 +240,7 @@ Status is also in `a1-claim-data/state.json` and `a1-claim-data/claim.log`.
 | Situation | What it does |
 |---|---|
 | Out of host capacity (500) | Normal. Tries every AD, then again next pass. |
-| Too many requests (429) | Ends that run early and waits for the next one. On Option B it waits longer each time (2 min, doubling up to 15 min, with a random extra so it isn't regular). |
+| Too many requests (429) | Pauses about 7 to 9 minutes (random, so it isn't regular), across GitHub runs too. If it happens again, the pause doubles, up to 30 minutes. |
 | 5xx or "internal error" | Treated like no capacity: tries again on the next AD. |
 | Missing or wrongly pasted secret | Caught before Oracle is even called, with the secret's name and a plain fix. |
 | Network drop or timeout | Re-checks whether the server got created anyway, then retries. |
@@ -249,11 +256,25 @@ Status is also in `a1-claim-data/state.json` and `a1-claim-data/claim.log`.
 
 - **GitHub's rules:** GitHub says Actions are meant for building and testing the
   code in the repo, and the well-known hitrov project warns that scheduled jobs
-  like this can break GitHub's terms. Each run here tries for about 3
-  minutes, but GitHub could still pause Actions on the repo. Option B on a free
+  like this can break GitHub's terms. Each run here is one short ask, but
+  GitHub could still pause Actions on the repo. Option B on a free
   Oracle AMD micro server avoids that.
 - **Free limits:** 2 OCPU / 12 GB of A1 and 200 GB of disk per Oracle account,
   in its home region only (Oracle's "Always Free Resources" page, December 2026).
+
+## Why some popular ideas aren't used
+
+- **A Reserved Public IP:** Oracle's "Always Free Resources" page doesn't list
+  reserved IPs, so one could cost money. The normal public IP the server gets
+  stays the same while the server exists, including through stop and start.
+- **A small boot disk plus a separate 150 GB data disk:** this repo gives the
+  whole free 200 GB to the boot disk instead, so there's nothing to attach or
+  mount. If you want a separate data disk later, lower `boot_volume_gb`.
+- **Ubuntu "Minimal":** it leaves out many everyday tools and the free disk
+  limit is the same either way, so the full Ubuntu 24.04 ARM image is used.
+- **Checking by server name:** this repo checks for *any* running or stopped A1
+  server in the account before every try, which is stricter than checking one
+  name, so it can never make a second one.
 
 ## Credits
 

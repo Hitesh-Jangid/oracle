@@ -1,7 +1,7 @@
 # Account 2: keeps trying to create one free Oracle ARM server
 # (VM.Standard.A1.Flex, 2 OCPU / 12 GB, Ubuntu 24.04 aarch64) in Account 2's
-# home region. Runs in GitHub's cloud every 5 minutes; each run keeps trying for
-# about 3 minutes. It never gives up on its own. When Account 2's server exists,
+# home region. Runs in GitHub's cloud every 5 minutes; each run asks once, and
+# waits about 8 minutes after a "too many requests" reply. It never gives up on its own. When Account 2's server exists,
 # this workflow switches only itself off. Account 1 is never affected.
 #
 # Secrets for Account 2 (repo Settings > Secrets and variables > Actions):
@@ -76,6 +76,7 @@ jobs:
           else
             ssh-keygen -q -t ed25519 -N "" -C oracle-a1 -f ~/.ssh/id
             echo "MADE_SSH_KEY=yes" >> "$GITHUB_ENV"
+            echo "A1_SSH_PRIVATE_KEY_FILE=$HOME/.ssh/id" >> "$GITHUB_ENV"
             echo "No SSH key secret, so this run made one. If the server is created now, the key is saved locked to this run."
           fi
           chmod 600 ~/.oci/config ~/.oci/oci_api_key.pem
@@ -102,7 +103,7 @@ jobs:
           M=$(date -u +%M); H=$(date -u +%H)
           if [ "$M" -lt 5 ]; then export A1_ERROR_ALERTS=yes; else export A1_ERROR_ALERTS=no; fi
           if [ "$H" = "03" ] && [ "$M" -lt 5 ]; then export A1_HEARTBEAT=yes; fi
-          if [ "$CHECK_ONLY" = "true" ]; then MODE="--check"; else MODE="--once --duration-minutes 3"; fi
+          if [ "$CHECK_ONLY" = "true" ]; then MODE="--check"; else MODE="--once"; fi
           set +e
           python oci_a1_claim.py --settings settings.ini $MODE
           code=$?
@@ -122,19 +123,18 @@ jobs:
           path: a1-claim-data/counters.json
           key: a1-counters-2-${{ github.run_id }}
 
-      - name: Lock the SSH key this run made
-        if: steps.claim.outputs.created_now == 'true' && env.MADE_SSH_KEY == 'yes'
-        run: |
-          python key_box.py lock ~/.ssh/id ~/.oci/oci_api_key.pem oracle-ssh-key-account2.locked
-          printf '\n### SSH key\nThis run made your SSH key. Download **oracle-ssh-key-account2** under Artifacts below, then unlock it with your Oracle API key (README, "Log in to your server"). It is kept for 90 days.\n' >> "$GITHUB_STEP_SUMMARY"
-
       - name: Save the locked SSH key
         if: steps.claim.outputs.created_now == 'true' && env.MADE_SSH_KEY == 'yes'
         uses: actions/upload-artifact@v4
         with:
           name: oracle-ssh-key-account2
-          path: oracle-ssh-key-account2.locked
+          path: a1-claim-data/oracle-ssh-key.locked
           retention-days: 90
+
+      - name: Note where the SSH key is
+        if: steps.claim.outputs.created_now == 'true' && env.MADE_SSH_KEY == 'yes'
+        run: |
+          printf '\n### SSH key\nThis run made your SSH key. A locked copy is under **Artifacts** below (kept 90 days) and in your Oracle account under Storage > Buckets > a1-claim-keys (kept). To unlock it, see "Log in to your server" in the README.\n' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Switch this workflow off (server created)
         if: steps.claim.outputs.claimed == 'true'
