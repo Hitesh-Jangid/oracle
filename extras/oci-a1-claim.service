@@ -1,0 +1,20 @@
+# systemd unit: keeps the claimer running, restarts it if it crashes or the
+# machine reboots or a settings error, and stops for good once the server exists.
+# Install: see "Option B" in the guide
+[Unit]
+Description=Claim an Oracle Always Free A1 instance
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=REPLACE_WITH_YOUR_USERNAME
+WorkingDirectory=/home/REPLACE_WITH_YOUR_USERNAME/oracle-a1-claim
+ExecStart=/home/REPLACE_WITH_YOUR_USERNAME/oracle-a1-claim/venv/bin/python oci_a1_claim.py --settings settings.ini
+Restart=on-failure
+RestartSec=120
+StartLimitIntervalSec=0
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

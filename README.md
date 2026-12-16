@@ -1,0 +1,244 @@
+# Get free Oracle ARM servers (2 OCPU / 12 GB) automatically, for two accounts
+
+This repo keeps asking Oracle for one **Always Free Ampere A1** server per account
+(VM.Standard.A1.Flex, 2 OCPU, 12 GB RAM, up to 200 GB disk) until Oracle has
+room, then sends you an alert and switches itself off. It runs in GitHub's cloud,
+so your laptop can be off.
+
+**Why the old script kept failing:** it depended on a login session that
+expires. This one signs each request with an **API key**, which does not expire,
+so there is nothing to log out of. It also tries every availability domain (AD)
+in your home region, waits politely when Oracle says "too many requests",
+survives network errors, and checks before every try so it never makes two servers.
+
+> Oracle's free ARM limit is now **2 OCPU and 12 GB RAM in total** per account
+> (changed in 2026, see Oracle's "Always Free Resources" page), plus **200 GB**
+> of disk in total. No script can force Oracle to have capacity; this one just
+> keeps asking every few minutes, day and night, which is what usually works.
+
+---
+
+## What you need
+
+- Your own Oracle Cloud Free Tier account (you sign in to its **home region**).
+- A free GitHub account.
+- 15 minutes.
+
+## Step 1: Make an SSH key (to log in to the server later)
+
+**Windows (PowerShell):**
+
+```powershell
+ssh-keygen -t ed25519
+Get-Content $env:USERPROFILE\.ssh\id_ed25519.pub
+```
+
+**Linux or Mac:**
+
+```bash
+ssh-keygen -t ed25519
+cat ~/.ssh/id_ed25519.pub
+```
+
+Press Enter at each question. Copy the one line it prints (starts with
+`ssh-ed25519`). That is your **SSH public key**. Keep the other file
+(`id_ed25519`, no .pub) private.
+
+## Step 2: Make an API key in Oracle
+
+1. Sign in at cloud.oracle.com.
+2. Click the profile icon (top right), then **My profile**.
+3. Open **API keys** (newer consoles put it under the **Tokens and keys** tab),
+   then **Add API key**.
+4. Pick **Generate API key pair**, click **Download private key** (a `.pem`
+   file), then **Add**.
+5. Oracle now shows a **Configuration file preview**. Copy all of it. It looks like:
+
+   ```ini
+   [DEFAULT]
+   user=ocid1.user.oc1..xxxx
+   fingerprint=12:34:...
+   tenancy=ocid1.tenancy.oc1..xxxx
+   region=ap-mumbai-1
+   key_file=<path to your private keyfile> # TODO
+   ```
+
+   Leave the `key_file` line as it is; the workflow fixes it. The `region` must be
+   your home region (the script checks this and tells you if it is wrong).
+
+## Step 3: Make sure you have a public network
+
+In Oracle, open **Networking > Virtual cloud networks**.
+If the list is empty: **Start VCN Wizard > Create VCN with Internet
+Connectivity**, keep the defaults, and create it. The script finds the public
+subnet and the newest Ubuntu ARM image by itself, so you don't need any OCIDs.
+
+## Step 4: Two accounts, one repo
+
+This repo runs **two separate workflows**, one per Oracle account:
+
+- **claim-account1** uses only the secrets ending in `_1`.
+- **claim-account2** uses only the secrets ending in `_2`.
+
+Each runs every 5 minutes in its own home region and asks for exactly
+**2 OCPU / 12 GB on Ubuntu 24.04 (ARM)**, nothing smaller. It never gives up on its
+own: capacity errors, rate limits, network drops and even settings errors just
+mean "try again next run". When one account gets its server, only that workflow
+switches itself off; the other keeps going. You can use one account or both.
+
+## Step 5: Add the secrets
+
+In the repo: **Settings > Secrets and variables > Actions > New repository secret**.
+Add each name below exactly as written.
+
+| Secret | What to paste |
+|---|---|
+| `OCI_CONFIG_1` | Account 1's Configuration file preview, whole, as Oracle shows it |
+| `OCI_KEY_1` | Account 1's private key: open the downloaded `.pem` in Notepad and paste everything, including the BEGIN and END lines |
+| `SSH_PUBLIC_KEY_1` | The `ssh-ed25519 ...` line for logging in to Account 1's server |
+| `OCI_CONFIG_2` | Account 2's Configuration file preview |
+| `OCI_KEY_2` | Account 2's private key `.pem` text |
+| `SSH_PUBLIC_KEY_2` | The SSH public key for Account 2's server (can be the same key, or your friend's own) |
+| `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` or `NTFY_TOPIC` | Optional, shared alert. Each alert starts with [Account 1] or [Account 2] |
+
+**About the `key_file` line:** leave it exactly as Oracle shows it
+(`key_file=<path to your private keyfile> # TODO`). The workflow replaces that line
+with the right path when it runs, so you never edit it.
+
+**Make sure the config preview and the `.pem` are from the same API key.**
+The fingerprint in the preview must match the key you downloaded with it.
+
+**About your friend's account:** their private key will sit in your repo's
+secrets, and whoever controls this repo could use it. Ask them first. A cleaner
+way is to add them as a collaborator (**Settings > Collaborators > Add people**)
+so they paste `OCI_CONFIG_2`, `OCI_KEY_2` and `SSH_PUBLIC_KEY_2` themselves.
+Never paste a private key into a chat or a file in the repo.
+
+## Step 6: Turn it on and check it
+
+1. Open the **Actions** tab. If GitHub asks, click to enable workflows.
+2. Click **claim-account1 > Run workflow**, then **claim-account2 > Run workflow**.
+3. Open each run and expand **Try to create Account N's server**. A healthy log looks like:
+
+   ```
+   Home region ap-mumbai-1 | ADs: xxxx:AP-MUMBAI-1-AD-1
+   Subnet: public subnet-... | Image: Canonical-Ubuntu-24.04-aarch64-... | Boot volume: 200 GB
+   [AP-MUMBAI-1-AD-1 2/12GB] Out of host capacity.
+   Single pass finished (capacity).
+   ```
+
+   "Out of host capacity" is normal. From now on both run by themselves every
+   5 minutes (GitHub sometimes runs scheduled jobs a few minutes late).
+   Each account needs its own public network (Step 3) in its own Oracle account.
+
+## Step 7: When it works
+
+- You get the alert with the server's public IP, and the workflow switches
+  itself off. The log also shows the IP.
+- Log in: `ssh -i ~/.ssh/id_ed25519 ubuntu@<public-ip>`
+- Keep the server in use. Oracle can reclaim an Always Free instance that stays
+  idle for 7 days (CPU, network and memory all under 20%).
+
+---
+
+## Alerts (optional)
+
+**Telegram:** in Telegram, message **@BotFather**, send `/newbot`, and follow the
+steps to get a bot token. Send your new bot any message (it can't message you
+first). Then message **@userinfobot** to get your chat id. Save both as secrets.
+
+**ntfy (no account needed):** install the ntfy app, subscribe to a long random
+topic name (like `a1-hitesh-7f3k9q2x`), and save that name as `NTFY_TOPIC`.
+Anyone who guesses the topic can read it, so make it hard to guess.
+
+To test alerts on your own computer: fill the alert lines in `settings.ini`
+and run `python3 oci_a1_claim.py --test-alert`. (Don't commit them to a public repo.)
+
+## Option B: an always-on Linux machine (tries every ~60 s)
+
+Faster than GitHub's 5 minutes, but it needs a Linux machine that stays on
+(for example a free AMD micro instance you already have in Oracle). Run only
+one option at a time.
+
+```bash
+sudo apt update && sudo apt install -y python3-venv
+mkdir -p ~/oracle-a1-claim && cd ~/oracle-a1-claim   # copy this repo's files here
+python3 -m venv venv && venv/bin/pip install -r requirements.txt
+
+mkdir -p ~/.oci
+nano ~/.oci/config              # paste the preview, set key_file=~/.oci/oci_api_key.pem
+nano ~/.oci/oci_api_key.pem     # paste the private key
+chmod 600 ~/.oci/config ~/.oci/oci_api_key.pem
+nano settings.ini               # set ssh_public_key_file, and an alert if you like
+
+venv/bin/python oci_a1_claim.py --check      # validates everything, creates nothing
+
+sudo cp extras/oci-a1-claim.service /etc/systemd/system/
+sudo sed -i "s/REPLACE_WITH_YOUR_USERNAME/$USER/g" /etc/systemd/system/oci-a1-claim.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now oci-a1-claim
+journalctl -u oci-a1-claim -f   # watch the log (Ctrl+C to stop watching)
+```
+
+systemd restarts it after a crash or reboot and stops it once the server exists.
+Status is also in `a1-claim-data/state.json` and `a1-claim-data/claim.log`.
+
+**Cron instead of systemd:** `*/5 * * * * cd ~/oracle-a1-claim && venv/bin/python oci_a1_claim.py --once`
+
+---
+
+## If something goes wrong
+
+| Log says | What to do |
+|---|---|
+| `OCI config problem ... fingerprint malformed` or a key error | `OCI_CONFIG` or `OCI_KEY` was pasted wrong. Paste them again in full. |
+| `Oracle rejected the API key (401)` | The key isn't added in Oracle, or the .pem doesn't match. Wait a minute after adding a key. |
+| `region ... but your home region is ...` | Change the `region=` line in `OCI_CONFIG` to your home region. |
+| `No public subnet found` | Do Step 3. |
+| `LimitExceeded ... Retrying anyway` | An A1 server may already exist in another compartment, or be stopped or still deleting. Check Compute > Instances; it keeps retrying meanwhile. |
+| `rate limited (429)` | Normal. It waits longer and carries on. |
+| A run is marked failed (red) | That account has a settings problem. It keeps retrying every 5 minutes, and the alert repeats about once an hour, until you fix the secret the log names. GitHub also emails you about failed runs. |
+| Scheduled runs stopped after weeks | GitHub pauses schedules in public repos after 60 days with no commits. Re-enable it. |
+
+## Settings you can change (`settings.ini`)
+
+- `shapes = 2:12` creates exactly 2 OCPU / 12 GB (the full free allowance).
+- `boot_volume_gb = 200` uses the whole free 200 GB for the boot disk. The script
+  lowers it automatically if other disks already use part of the 200 GB.
+- `image_os_version = 24.04`: each run looks up the newest Canonical Ubuntu 24.04
+  aarch64 image in that account's own region, so no image OCID is hard-coded.
+- `interval_seconds = 60` is the pause between passes on Option B.
+
+---
+
+## How it handles problems
+
+| Situation | What it does |
+|---|---|
+| Out of host capacity (500) | Normal. Tries every AD, then again next pass. |
+| Too many requests (429) | Stops this pass and waits longer (2 min, doubling up to 15 min). |
+| Network drop or timeout | Re-checks whether the server got created anyway, then retries. |
+| Oracle accepts, then deletes the new server | Notices and keeps trying. |
+| LimitExceeded | Re-checks for an existing server; if none, keeps retrying. |
+| Bad key, wrong region, no public subnet | Logs exactly what to fix, alerts about once an hour, keeps retrying. |
+| A server already exists | Never creates a second one; reports it and switches that account off. |
+| Two copies start at once | A lock file lets only one run (Option B). GitHub's concurrency setting does the same. |
+
+## Good to know
+
+- **GitHub's rules:** GitHub says Actions are meant for building and testing the
+  code in the repo, and the well-known hitrov project warns that scheduled jobs
+  like this can break GitHub's terms. Each run here is one short pass (about a
+  minute), but GitHub could still pause Actions on the repo. Option B on a free
+  Oracle AMD micro server avoids that.
+- **Free limits:** 2 OCPU / 12 GB of A1 and 200 GB of disk per Oracle account,
+  in its home region only (Oracle's "Always Free Resources" page, December 2026).
+
+## Credits
+
+Ideas checked against these open-source projects (no code copied):
+
+- [hitrov/oci-arm-host-capacity](https://github.com/hitrov/oci-arm-host-capacity): count
+  existing instances of the shape before launching, so it never makes duplicates.
+- [Alex Pua's write-up](https://dev.to/alexpua/how-i-stopped-fighting-oracles-out-of-host-capacity-and-let-a-script-catch-a-free-arm-server-for-41a6):
+  split errors into "retry" and "needs a fix", rotate ADs, and a read-only config check.

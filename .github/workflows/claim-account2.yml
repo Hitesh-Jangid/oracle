@@ -1,0 +1,87 @@
+# Account 2: tries to create one free 2 OCPU / 12 GB Oracle ARM server.
+# Runs in GitHub's cloud every 5 minutes, separately from the other account.
+# It never gives up on its own: it keeps trying until Account 2's server exists,
+# then switches only itself off. The other account is never affected.
+#
+# Secrets for Account 2 (repo Settings > Secrets and variables > Actions):
+#   OCI_CONFIG_2      the "Configuration file preview" text from Oracle, pasted as-is
+#   OCI_KEY_2         the full text of Account 2's private key .pem file
+#   SSH_PUBLIC_KEY_2  the SSH public key for logging in to Account 2's server
+# Optional alerts, shared by both accounts: TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID, or NTFY_TOPIC
+name: claim-account2
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  actions: write   # lets this workflow switch itself off when done
+
+concurrency:
+  group: claim-account2
+  cancel-in-progress: false
+
+jobs:
+  claim:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Oracle SDK
+        run: pip install -r requirements.txt
+
+      - name: Write Account 2 config from secrets
+        env:
+          OCI_CONFIG: ${{ secrets.OCI_CONFIG_2 }}
+          OCI_KEY: ${{ secrets.OCI_KEY_2 }}
+          SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY_2 }}
+        run: |
+          if [ -z "$OCI_CONFIG" ] || [ -z "$OCI_KEY" ] || [ -z "$SSH_PUBLIC_KEY" ]; then
+            echo "::error::Add the OCI_CONFIG_2, OCI_KEY_2 and SSH_PUBLIC_KEY_2 secrets first."; exit 1
+          fi
+          mkdir -p ~/.oci ~/.ssh
+          printf '%s\n' "$OCI_CONFIG" | sed 's#^key_file[[:space:]]*=.*#key_file=~/.oci/oci_api_key.pem#' > ~/.oci/config
+          grep -q '^key_file' ~/.oci/config || echo 'key_file=~/.oci/oci_api_key.pem' >> ~/.oci/config
+          printf '%s\n' "$OCI_KEY" > ~/.oci/oci_api_key.pem
+          printf '%s\n' "$SSH_PUBLIC_KEY" > ~/.ssh/id.pub
+          chmod 600 ~/.oci/config ~/.oci/oci_api_key.pem
+
+      - name: Try to create Account 2's server
+        id: claim
+        env:
+          A1_LABEL: Account 2
+          A1_SSH_KEY_FILE: ~/.ssh/id.pub
+          A1_TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          A1_TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+          A1_NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          # "Needs a fix" alerts go out about once an hour, not every 5 minutes.
+          if [ "$(date -u +%M)" -lt 5 ]; then export A1_ERROR_ALERTS=yes; else export A1_ERROR_ALERTS=no; fi
+          set +e
+          python oci_a1_claim.py --settings settings.ini --once
+          code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          if grep -q '"claimed": true' a1-claim-data/state.json 2>/dev/null; then
+            echo "claimed=true" >> "$GITHUB_OUTPUT"
+          fi
+          exit 0
+
+      - name: Switch this workflow off (server created)
+        if: steps.claim.outputs.claimed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/claim-account2.yml/disable"
+
+      - name: Mark the run as failed if something needs fixing
+        if: steps.claim.outputs.code != '0'
+        run: |
+          echo "::error::Account 2 needs a fix (code ${{ steps.claim.outputs.code }}). It keeps retrying every 5 minutes; read the log above."
+          exit 1
