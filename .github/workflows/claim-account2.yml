@@ -60,7 +60,8 @@ jobs:
           for k in user fingerprint tenancy region; do
             v=$(printf '%s\n' "$OCI_CONFIG" | sed -n "s/^[[:space:]]*$k[[:space:]]*=[[:space:]]*//p" | head -1 | tr -d '\r')
             [ -n "$v" ] || fail "OCI_CONFIG_2 has no '$k=' line. Copy the preview again; each setting must be on its own line."
-            [ "$k" = region ] || echo "::add-mask::$v"
+            echo "::add-mask::$v"
+            [ "$k" = region ] && echo "::add-mask::$(printf '%s' "$v" | tr '[:lower:]' '[:upper:]')"
           done
           printf '%s' "$OCI_KEY" | grep -q "PRIVATE KEY" || fail "OCI_KEY_2 is not a private key. It must include the -----BEGIN PRIVATE KEY----- line. (Did you paste the public key?)"
           if [ -n "$SSH_PUBLIC_KEY" ]; then

@@ -125,7 +125,7 @@ and look at its **Summary** page. It shows a small table like this:
   sends one short message a day (about 8:30 AM India time) with its total tries,
   so you know it's alive even when nothing changes.
 
-The run log never prints your OCIDs, fingerprint, IP or private key. GitHub
+The run log never prints your OCIDs, fingerprint, region, IP or private key. GitHub
 hides them as `***`, because this repo's logs are public.
 
 ## Log in to your server
