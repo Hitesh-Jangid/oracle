@@ -22,6 +22,7 @@ Exit codes (used by systemd to decide whether to restart):
 Run:  python3 oci_a1_claim.py --settings settings.ini
       python3 oci_a1_claim.py --settings settings.ini --check   (validate only)
       python3 oci_a1_claim.py --settings settings.ini --once    (one pass, for cron)
+      python3 oci_a1_claim.py --once --duration-minutes 3        (passes for 3 min, for GitHub)
 """
 
 import argparse
@@ -58,6 +59,25 @@ NO_RETRY = oci.retry.NoneRetryStrategy()
 
 log = logging.getLogger("a1claim")
 _stop = False
+IN_GHA = os.environ.get("GITHUB_ACTIONS") == "true"
+
+
+def gha_mask(*values):
+    """On GitHub Actions, hide these values in the (public) run logs."""
+    if IN_GHA:
+        for v in values:
+            if v:
+                print(f"::add-mask::{v}", flush=True)
+
+
+def gha_note(level, msg):
+    """Show a message on the GitHub run page (level: notice, warning, error)."""
+    if IN_GHA:
+        print(f"::{level}::{msg}", flush=True)
+
+
+def ad_short(ad):
+    return ad.split(":")[-1]
 
 
 class ConfigError(Exception):
@@ -237,6 +257,7 @@ class Oci:
         self.storage = oci.core.BlockstorageClient(self.cfg, timeout=timeout)
         self.tenancy = self.cfg["tenancy"]
         self.region = self.cfg["region"]
+        gha_mask(self.cfg.get("user"), self.cfg.get("tenancy"), self.cfg.get("fingerprint"))
 
 
 def all_pages(fn, *args, **kwargs):
@@ -361,7 +382,8 @@ def prepare(o, s):
 
     plan = {"compartment": comp, "ads": ads, "subnet": subnet.id, "subnet_name": subnet.display_name,
             "image": image_id, "image_name": image_name, "ssh_key": ssh_key, "boot_gb": boot}
-    log.info("Home region %s | ADs: %s", o.region, ", ".join(ads))
+    gha_mask(comp, subnet.id, *{a.split(":")[0] for a in ads if ":" in a})
+    log.info("Home region %s | ADs: %s", o.region, ", ".join(ad_short(a) for a in ads))
     log.info("Subnet: %s | Image: %s | Boot volume: %s GB", subnet.display_name, image_name, boot)
     log.info("Sizes to try: %s", ", ".join(f"{a:g} OCPU/{b:g} GB" for a, b in s["shapes"]))
     return plan
@@ -372,13 +394,16 @@ def prepare(o, s):
 def report_existing(o, s, plan, insts, newly_created):
     i = insts[0]
     ip = public_ip(o, plan["compartment"], i.id)
+    gha_mask(ip, i.id)
     cfg = i.shape_config
     size = f"{cfg.ocpus:g} OCPU / {cfg.memory_in_gbs:g} GB" if cfg else "?"
     body = (f"Name: {i.display_name}\nState: {i.lifecycle_state}\nSize: {size}\n"
-            f"AD: {i.availability_domain}\nPublic IP: {ip or 'not assigned yet'}\n"
+            f"AD: {ad_short(i.availability_domain)}\nPublic IP: {ip or 'not assigned yet'}\n"
             f"SSH: ssh ubuntu@{ip or '<ip>'}\nInstance OCID: {i.id}")
     log.info("A1 instance %s:\n%s", "CREATED" if newly_created else "already exists", body)
     write_state(s, claimed=True, instance_id=i.id, public_ip=ip, size=size)
+    gha_note("notice", f"Server {'created' if newly_created else 'already exists'}: {size}, "
+                       f"state {i.lifecycle_state}. IP is in your alert and in the Oracle console.")
     if newly_created:
         send_alert(s, "Oracle free ARM server created", body)
 
@@ -432,7 +457,8 @@ def one_pass(o, s, plan, stats):
             if _stop:
                 return result
             stats["attempts"] += 1
-            label = f"{ad.split(':')[-1]} {ocpus:g}/{mem:g}GB"
+            stats["ads"].add(ad_short(ad))
+            label = f"{ad_short(ad)} {ocpus:g}/{mem:g}GB"
             try:
                 inst = try_launch(o, s, plan, ad, ocpus, mem)
                 log.info("Launch accepted in %s (%s). Waiting for RUNNING...", label, inst.id)
@@ -447,9 +473,12 @@ def one_pass(o, s, plan, stats):
                 msg = (e.message or "").strip()
                 if e.status == 429 or e.code == "TooManyRequests":
                     log.warning("[%s] rate limited (429). Backing off.", label)
+                    stats["rate_limited"] += 1
+                    stats["last_error"] = "TooManyRequests (rate limited)"
                     return "ratelimited"
                 if e.status in (500, 502, 503, 504) or "capacity" in msg.lower():
                     log.info("[%s] %s", label, msg or e.code)
+                    stats["capacity" if "capacity" in msg.lower() else "other"] += 1
                     stats["last_error"] = msg or e.code
                 elif e.code == "LimitExceeded" or "limit" in msg.lower():
                     # Can happen while an old instance is still terminating, or if an
@@ -464,6 +493,7 @@ def one_pass(o, s, plan, stats):
                                 "another compartment (or a stopped one), this will keep failing; "
                                 "check Compute > Instances. Retrying anyway.")
                     stats["last_error"] = msg or e.code
+                    stats["other"] += 1
                     result = "error"
                 elif e.status in (401, 403) or e.code in ("NotAuthenticated", "NotAuthorizedOrNotFound"):
                     raise ConfigError(f"Not allowed ({e.status} {e.code}): {msg}. Check the API key, "
@@ -472,11 +502,15 @@ def one_pass(o, s, plan, stats):
                     raise ConfigError(f"Oracle rejected the request ({e.status} {e.code}): {msg}")
                 else:
                     log.warning("[%s] %s %s: %s", label, e.status, e.code, msg)
+                    stats["other"] += 1
+                    stats["last_error"] = f"{e.status} {e.code}: {msg}"
                     result = "error"
             except (oci.exceptions.RequestException, oci.exceptions.ConnectTimeout,
                     ConnectionError, TimeoutError, OSError) as e:
                 # The request may or may not have reached Oracle: re-check before going on.
                 log.warning("[%s] network problem: %s", label, e)
+                stats["network"] += 1
+                stats["last_error"] = f"network: {type(e).__name__}"
                 result = "error"
                 try:
                     insts = existing_a1(o, plan["compartment"])
@@ -490,18 +524,91 @@ def one_pass(o, s, plan, stats):
     return result
 
 
-def run(s, once=False, check=False):
+def load_counters(s):
+    try:
+        with open(os.path.join(s["data_dir"], "counters.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_counters(s, stats):
+    """Running totals across runs. Holds counts and times only, nothing private."""
+    c = load_counters(s)
+    now = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
+    c.setdefault("first_attempt", now)
+    c["last_run"] = now
+    for k in ("attempts", "capacity", "rate_limited", "network", "other"):
+        c["total_" + k] = c.get("total_" + k, 0) + stats[k]
+    if stats["last_error"]:
+        c["last_error"] = stats["last_error"]
+    try:
+        with open(os.path.join(s["data_dir"], "counters.json"), "w", encoding="utf-8") as f:
+            json.dump(c, f, indent=2)
+    except OSError as e:
+        log.warning("Could not save counters: %s", e)
+    return c
+
+
+def write_summary(s, outcome, stats=None, totals=None, plan_region="", fix=""):
+    """A short status table on the GitHub run page, so you can see it working."""
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    who = s.get("label") or "Oracle A1"
+    lines = [f"## {who}: " + {"trying": "still trying (normal)", "claimed": "server ready",
+                                "needs_fix": "needs a fix", "checked": "settings OK"}[outcome], ""]
+    if outcome == "checked":
+        lines += ["The API key, home region, public subnet and Ubuntu 24.04 ARM image were all found. "
+                  "Nothing was created. Run the workflow again without the tick to start trying."]
+    if outcome == "needs_fix":
+        lines += [f"**What to fix:** {fix}", "",
+                  "It tries again on the next scheduled run (every 5 minutes)."]
+    elif outcome == "claimed":
+        lines += ["The free 2 OCPU / 12 GB server exists. Its public IP is in your alert and in "
+                  "the Oracle console (Compute > Instances). This workflow now switches itself off."]
+    if stats is not None:
+        t = totals or {}
+        lines += ["", "| | This run | Since first run |", "|---|---|---|",
+                  f"| Region | {plan_region or '?'} | |",
+                  f"| Availability domains tried | {', '.join(sorted(stats['ads'])) or '-'} | |",
+                  f"| Launch attempts | {stats['attempts']} | {t.get('total_attempts', '-')} |",
+                  f"| Out of host capacity | {stats['capacity']} | {t.get('total_capacity', '-')} |",
+                  f"| Rate limited (429) | {stats['rate_limited']} | {t.get('total_rate_limited', '-')} |",
+                  f"| Network problems | {stats['network']} | {t.get('total_network', '-')} |",
+                  f"| Other errors | {stats['other']} | {t.get('total_other', '-')} |",
+                  f"| Last Oracle message | {stats['last_error'] or '-'} | |",
+                  f"| Counting since | | {t.get('first_attempt', '-')} |"]
+        if outcome == "trying":
+            lines += ["", "Next try: the next scheduled run, about 5 minutes from now."]
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except OSError:
+        pass
+
+
+def new_stats():
+    return {"attempts": 0, "capacity": 0, "rate_limited": 0, "network": 0, "other": 0,
+            "last_error": "", "ads": set()}
+
+
+def run(s, once=False, check=False, duration_min=0.0):
     o = Oci(s)
     plan = prepare(o, s)
     if check:
         insts = existing_a1(o, plan["compartment"])
         log.info("Settings look good. Existing A1 instances: %d", len(insts))
+        gha_note("notice", f"Preflight OK in {o.region}: key, region, subnet and Ubuntu image found.")
+        write_summary(s, "checked")
         return 0
 
-    stats = {"attempts": 0, "last_error": ""}
+    stats = new_stats()
     backoff = 0.0
     passes = 0
     started = time.time()
+    budget = duration_min * 60
+    result = "capacity"
     while not _stop:
         passes += 1
         try:
@@ -510,23 +617,27 @@ def run(s, once=False, check=False):
             raise
         except oci.exceptions.ServiceError as e:
             if e.status == 429:
+                stats["rate_limited"] += 1
                 result = "ratelimited"
             else:
                 log.warning("Oracle error while checking: %s %s %s", e.status, e.code, e.message)
+                stats["other"] += 1
+                stats["last_error"] = f"{e.status} {e.code}"
                 result = "error"
         except Exception as e:  # network blips during the pre-check etc.
             log.warning("Temporary problem: %s", e)
+            stats["network"] += 1
+            stats["last_error"] = f"network: {type(e).__name__}"
             result = "error"
 
         if result == "claimed":
+            totals = save_counters(s, stats)
+            write_summary(s, "claimed", stats, totals, o.region)
             return 0
 
         write_state(s, claimed=False, attempts=stats["attempts"], passes=passes,
                     last_error=stats["last_error"], last_result=result,
                     running_hours=round((time.time() - started) / 3600, 2))
-        if once:
-            log.info("Single pass finished (%s).", result)
-            return 0
 
         if result == "ratelimited":
             backoff = min(s["max_backoff"], max(120.0, backoff * 2 or 120.0))
@@ -538,6 +649,24 @@ def run(s, once=False, check=False):
             backoff = 0.0
             wait = s["interval"]
         wait *= random.uniform(1 - s["jitter"], 1 + s["jitter"])
+
+        if once:
+            elapsed = time.time() - started
+            # One pass only, or the time budget is used up, or Oracle asked us to slow
+            # down: end this run and let the next scheduled run carry on.
+            if budget <= 0 or result == "ratelimited" or elapsed + wait > budget:
+                totals = save_counters(s, stats)
+                log.info("Run finished (%s): %d attempts this run, %s in total.", result,
+                         stats["attempts"], totals.get("total_attempts"))
+                write_summary(s, "trying", stats, totals, o.region)
+                if os.environ.get("A1_HEARTBEAT", "").lower() in ("yes", "true", "1"):
+                    send_alert(s, "Still trying (daily update)",
+                               f"Attempts since {totals.get('first_attempt')}: "
+                               f"{totals.get('total_attempts')}\n"
+                               f"Last Oracle message: {totals.get('last_error', '-')}\n"
+                               "This is normal. You get another alert the moment it succeeds.")
+                return 0
+
         if passes % 10 == 0:
             log.info("Still trying: %d attempts in %.1f h. Next pass in %.0f s.",
                      stats["attempts"], (time.time() - started) / 3600, wait)
@@ -559,6 +688,8 @@ def main():
                                                        "settings.ini"))
     ap.add_argument("--once", action="store_true", help="one pass over all ADs, then exit (cron)")
     ap.add_argument("--check", action="store_true", help="validate settings and exit")
+    ap.add_argument("--duration-minutes", type=float, default=0.0,
+                    help="with --once: keep making passes for this many minutes")
     ap.add_argument("--test-alert", action="store_true", help="send a test alert and exit")
     args = ap.parse_args()
 
@@ -583,9 +714,11 @@ def main():
         return 0
 
     try:
-        return run(s, once=args.once, check=args.check)
+        return run(s, once=args.once, check=args.check, duration_min=args.duration_minutes)
     except ConfigError as e:
         log.error("CONFIG ERROR: %s", e)
+        gha_note("error", f"Needs a fix: {e}")
+        write_summary(s, "needs_fix", fix=str(e))
         write_state(s, claimed=False, stopped_reason=str(e))
         if s["error_alerts"].lower() in ("yes", "true", "1"):
             send_alert(s, "Oracle A1 claimer needs a fix", f"It keeps retrying, but this must be fixed first:\n{e}")

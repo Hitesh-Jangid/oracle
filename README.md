@@ -117,19 +117,40 @@ Never paste a private key into a chat or a file in the repo.
 ## Step 6: Turn it on and check it
 
 1. Open the **Actions** tab. If GitHub asks, click to enable workflows.
-2. Click **claim-account1 > Run workflow**, then **claim-account2 > Run workflow**.
-3. Open each run and expand **Try to create Account N's server**. A healthy log looks like:
+2. First check the settings without creating anything: click
+   **claim-account1 > Run workflow**, tick **Only check the settings**, and run it.
+   Do the same for **claim-account2**. A green run means the key, region,
+   network and Ubuntu image are all fine. A red run names the exact secret or
+   setting to fix.
+3. Then click **Run workflow** again on each, without the tick. From now on both
+   run by themselves every 5 minutes (GitHub sometimes starts scheduled jobs a
+   few minutes late). Each run keeps trying for about 3 minutes.
 
-   ```
-   Home region ap-mumbai-1 | ADs: xxxx:AP-MUMBAI-1-AD-1
-   Subnet: public subnet-... | Image: Canonical-Ubuntu-24.04-aarch64-... | Boot volume: 200 GB
-   [AP-MUMBAI-1-AD-1 2/12GB] Out of host capacity.
-   Single pass finished (capacity).
-   ```
+## How to tell it's working
 
-   "Out of host capacity" is normal. From now on both run by themselves every
-   5 minutes (GitHub sometimes runs scheduled jobs a few minutes late).
-   Each account needs its own public network (Step 3) in its own Oracle account.
+You never have to guess. Open **Actions**, click the newest run of an account,
+and look at its **Summary** page. It shows a small table like this:
+
+| | This run | Since first run |
+|---|---|---|
+| Launch attempts | 3 | 412 |
+| Out of host capacity | 3 | 405 |
+| Rate limited (429) | 0 | 6 |
+| Last Oracle message | Out of host capacity. | |
+
+- **Green run, "still trying (normal)":** everything is set up right. Oracle simply has
+  no free A1 space yet. It keeps going on its own.
+- **Red run, "needs a fix":** the summary says exactly what to fix (a secret, the
+  region, the network). It keeps retrying every 5 minutes until you fix it.
+  GitHub also emails you about failed runs.
+- **"server ready":** the summary says so, you get the alert with the IP, and
+  that account's workflow switches itself off. The other account keeps going.
+- **Daily "still trying" alert:** if you set up Telegram or ntfy, each account
+  sends one short message a day (about 8:30 AM India time) with its total tries,
+  so you know it's alive even when nothing changes.
+
+The run log never prints your OCIDs, fingerprint, IP or private key. GitHub
+hides them as `***`, because this repo's logs are public.
 
 ## Step 7: When it works
 
@@ -197,6 +218,8 @@ Status is also in `a1-claim-data/state.json` and `a1-claim-data/claim.log`.
 | `No public subnet found` | Do Step 3. |
 | `LimitExceeded ... Retrying anyway` | An A1 server may already exist in another compartment, or be stopped or still deleting. Check Compute > Instances; it keeps retrying meanwhile. |
 | `rate limited (429)` | Normal. It waits longer and carries on. |
+| `Secret OCI_KEY_1 is missing` or `is not a private key` | Paste the whole `.pem` private key (with the BEGIN and END lines) into that secret. |
+| `OCI_CONFIG_1 has no 'tenancy=' line` | Copy the Configuration file preview again so each setting is on its own line. |
 | A run is marked failed (red) | That account has a settings problem. It keeps retrying every 5 minutes, and the alert repeats about once an hour, until you fix the secret the log names. GitHub also emails you about failed runs. |
 | Scheduled runs stopped after weeks | GitHub pauses schedules in public repos after 60 days with no commits. Re-enable it. |
 
@@ -216,7 +239,9 @@ Status is also in `a1-claim-data/state.json` and `a1-claim-data/claim.log`.
 | Situation | What it does |
 |---|---|
 | Out of host capacity (500) | Normal. Tries every AD, then again next pass. |
-| Too many requests (429) | Stops this pass and waits longer (2 min, doubling up to 15 min). |
+| Too many requests (429) | Ends that run early and waits for the next one. On Option B it waits longer each time (2 min, doubling up to 15 min, with a random extra so it isn't regular). |
+| 5xx or "internal error" | Treated like no capacity: tries again on the next AD. |
+| Missing or wrongly pasted secret | Caught before Oracle is even called, with the secret's name and a plain fix. |
 | Network drop or timeout | Re-checks whether the server got created anyway, then retries. |
 | Oracle accepts, then deletes the new server | Notices and keeps trying. |
 | LimitExceeded | Re-checks for an existing server; if none, keeps retrying. |
@@ -228,8 +253,8 @@ Status is also in `a1-claim-data/state.json` and `a1-claim-data/claim.log`.
 
 - **GitHub's rules:** GitHub says Actions are meant for building and testing the
   code in the repo, and the well-known hitrov project warns that scheduled jobs
-  like this can break GitHub's terms. Each run here is one short pass (about a
-  minute), but GitHub could still pause Actions on the repo. Option B on a free
+  like this can break GitHub's terms. Each run here tries for about 3
+  minutes, but GitHub could still pause Actions on the repo. Option B on a free
   Oracle AMD micro server avoids that.
 - **Free limits:** 2 OCPU / 12 GB of A1 and 200 GB of disk per Oracle account,
   in its home region only (Oracle's "Always Free Resources" page, December 2026).

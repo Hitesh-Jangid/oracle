@@ -1,7 +1,8 @@
-# Account 1: tries to create one free 2 OCPU / 12 GB Oracle ARM server.
-# Runs in GitHub's cloud every 5 minutes, separately from the other account.
-# It never gives up on its own: it keeps trying until Account 1's server exists,
-# then switches only itself off. The other account is never affected.
+# Account 1: keeps trying to create one free Oracle ARM server
+# (VM.Standard.A1.Flex, 2 OCPU / 12 GB, Ubuntu 24.04 aarch64) in Account 1's
+# home region. Runs in GitHub's cloud every 5 minutes; each run keeps trying for
+# about 3 minutes. It never gives up on its own. When Account 1's server exists,
+# this workflow switches only itself off. Account 2 is never affected.
 #
 # Secrets for Account 1 (repo Settings > Secrets and variables > Actions):
 #   OCI_CONFIG_1      the "Configuration file preview" text from Oracle, pasted as-is
@@ -13,7 +14,12 @@ name: claim-account1
 on:
   schedule:
     - cron: "*/5 * * * *"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      check_only:
+        description: "Only check the settings (creates nothing)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -26,7 +32,9 @@ concurrency:
 jobs:
   claim:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 10
+    env:
+      ACCOUNT: "Account 1"
     steps:
       - uses: actions/checkout@v4
 
@@ -38,21 +46,37 @@ jobs:
       - name: Install Oracle SDK
         run: pip install -r requirements.txt
 
-      - name: Write Account 1 config from secrets
+      - name: Check and write Account 1 secrets
         env:
           OCI_CONFIG: ${{ secrets.OCI_CONFIG_1 }}
           OCI_KEY: ${{ secrets.OCI_KEY_1 }}
           SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY_1 }}
         run: |
-          if [ -z "$OCI_CONFIG" ] || [ -z "$OCI_KEY" ] || [ -z "$SSH_PUBLIC_KEY" ]; then
-            echo "::error::Add the OCI_CONFIG_1, OCI_KEY_1 and SSH_PUBLIC_KEY_1 secrets first."; exit 1
-          fi
+          fail() { echo "::error title=$ACCOUNT needs a fix::$1"; printf '## %s: needs a fix\n\n**What to fix:** %s\n' "$ACCOUNT" "$1" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+          [ -n "$OCI_CONFIG" ] || fail "Secret OCI_CONFIG_1 is missing. Paste the Configuration file preview from Oracle."
+          [ -n "$OCI_KEY" ] || fail "Secret OCI_KEY_1 is missing. Paste the whole .pem private key."
+          [ -n "$SSH_PUBLIC_KEY" ] || fail "Secret SSH_PUBLIC_KEY_1 is missing. Paste your ssh-ed25519 or ssh-rsa public key."
+          for k in user fingerprint tenancy region; do
+            v=$(printf '%s\n' "$OCI_CONFIG" | sed -n "s/^[[:space:]]*$k[[:space:]]*=[[:space:]]*//p" | head -1 | tr -d '\r')
+            [ -n "$v" ] || fail "OCI_CONFIG_1 has no '$k=' line. Copy the preview again; each setting must be on its own line."
+            [ "$k" = region ] || echo "::add-mask::$v"
+          done
+          printf '%s' "$OCI_KEY" | grep -q "PRIVATE KEY" || fail "OCI_KEY_1 is not a private key. It must include the -----BEGIN PRIVATE KEY----- line. (Did you paste the public key?)"
+          case "$SSH_PUBLIC_KEY" in ssh-*|ecdsa-*) ;; *) fail "SSH_PUBLIC_KEY_1 must start with ssh-ed25519, ssh-rsa or ecdsa-. Paste the .pub file, not the private key." ;; esac
           mkdir -p ~/.oci ~/.ssh
-          printf '%s\n' "$OCI_CONFIG" | sed 's#^key_file[[:space:]]*=.*#key_file=~/.oci/oci_api_key.pem#' > ~/.oci/config
+          printf '%s\n' "$OCI_CONFIG" | tr -d '\r' | sed 's#^[[:space:]]*key_file[[:space:]]*=.*#key_file=~/.oci/oci_api_key.pem#' > ~/.oci/config
           grep -q '^key_file' ~/.oci/config || echo 'key_file=~/.oci/oci_api_key.pem' >> ~/.oci/config
-          printf '%s\n' "$OCI_KEY" > ~/.oci/oci_api_key.pem
-          printf '%s\n' "$SSH_PUBLIC_KEY" > ~/.ssh/id.pub
+          printf '%s\n' "$OCI_KEY" | tr -d '\r' > ~/.oci/oci_api_key.pem
+          printf '%s\n' "$SSH_PUBLIC_KEY" | tr -d '\r' > ~/.ssh/id.pub
           chmod 600 ~/.oci/config ~/.oci/oci_api_key.pem
+          echo "Secrets for $ACCOUNT look complete."
+
+      - name: Restore Account 1 counters
+        uses: actions/cache/restore@v4
+        with:
+          path: a1-claim-data/counters.json
+          key: a1-counters-1-${{ github.run_id }}
+          restore-keys: a1-counters-1-
 
       - name: Try to create Account 1's server
         id: claim
@@ -62,17 +86,28 @@ jobs:
           A1_TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           A1_TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
           A1_NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          CHECK_ONLY: ${{ inputs.check_only }}
         run: |
-          # "Needs a fix" alerts go out about once an hour, not every 5 minutes.
-          if [ "$(date -u +%M)" -lt 5 ]; then export A1_ERROR_ALERTS=yes; else export A1_ERROR_ALERTS=no; fi
+          # "Needs a fix" alerts at most about once an hour; a "still trying" alert once a day (03:00 UTC).
+          M=$(date -u +%M); H=$(date -u +%H)
+          if [ "$M" -lt 5 ]; then export A1_ERROR_ALERTS=yes; else export A1_ERROR_ALERTS=no; fi
+          if [ "$H" = "03" ] && [ "$M" -lt 5 ]; then export A1_HEARTBEAT=yes; fi
+          if [ "$CHECK_ONLY" = "true" ]; then MODE="--check"; else MODE="--once --duration-minutes 3"; fi
           set +e
-          python oci_a1_claim.py --settings settings.ini --once
+          python oci_a1_claim.py --settings settings.ini $MODE
           code=$?
           echo "code=$code" >> "$GITHUB_OUTPUT"
           if grep -q '"claimed": true' a1-claim-data/state.json 2>/dev/null; then
             echo "claimed=true" >> "$GITHUB_OUTPUT"
           fi
           exit 0
+
+      - name: Save Account 1 counters
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: a1-claim-data/counters.json
+          key: a1-counters-1-${{ github.run_id }}
 
       - name: Switch this workflow off (server created)
         if: steps.claim.outputs.claimed == 'true'
@@ -83,5 +118,5 @@ jobs:
       - name: Mark the run as failed if something needs fixing
         if: steps.claim.outputs.code != '0'
         run: |
-          echo "::error::Account 1 needs a fix (code ${{ steps.claim.outputs.code }}). It keeps retrying every 5 minutes; read the log above."
+          echo "::error title=$ACCOUNT needs a fix::See the summary and log above. It keeps retrying every 5 minutes until fixed."
           exit 1
