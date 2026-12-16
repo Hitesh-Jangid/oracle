@@ -44,6 +44,7 @@ from email.message import EmailMessage
 
 try:
     import oci
+    import requests
 except ImportError:  # pragma: no cover
     print("The 'oci' package is missing. Install it with:  python3 -m pip install oci")
     sys.exit(2)
@@ -120,6 +121,7 @@ def load_settings(path):
         "oci_profile": get("oci", "profile", "DEFAULT"),
         "compartment_id": get("oci", "compartment_id"),
         "subnet_id": get("oci", "subnet_id"),
+        "auto_network": get("oci", "auto_network", "yes"),
         "image_id": get("oci", "image_id"),
         "image_os": get("oci", "image_os", "Canonical Ubuntu"),
         "image_os_version": get("oci", "image_os_version", "24.04"),
@@ -299,16 +301,96 @@ def pick_image(o, s, comp):
     return img.id, img.display_name
 
 
-def pick_subnet(o, s, comp):
+NET_VCN = "a1-claim-vcn"
+NET_IGW = "a1-claim-internet"
+NET_SUBNET = "a1-claim-public"
+
+
+def wait_available(get_fn, ocid, what, timeout=180):
+    """Poll until an Oracle network object is AVAILABLE."""
+    end = time.time() + timeout
+    while True:
+        obj = get_fn(ocid).data
+        if obj.lifecycle_state == "AVAILABLE":
+            return obj
+        if time.time() > end:
+            raise ConfigError(f"Oracle took too long to make the {what}. It will try again next run.")
+        time.sleep(3)
+
+
+def create_network(o, comp):
+    """Make (or finish making) a small public network inside the free limits.
+
+    Idempotent: everything is found by name first, so re-running never makes a
+    second VCN, gateway or subnet."""
+    net = o.network
+    try:
+        vcns = [v for v in all_pages(net.list_vcns, comp, display_name=NET_VCN)
+                if v.lifecycle_state in ("AVAILABLE", "PROVISIONING")]
+        if vcns:
+            vcn = wait_available(net.get_vcn, vcns[0].id, "network")
+            log.info("Reusing the network %s made earlier.", NET_VCN)
+        else:
+            log.info("No public network found. Creating %s (free) ...", NET_VCN)
+            vcn = net.create_vcn(oci.core.models.CreateVcnDetails(
+                compartment_id=comp, cidr_blocks=["10.0.0.0/16"],
+                display_name=NET_VCN, dns_label="a1claim")).data
+            vcn = wait_available(net.get_vcn, vcn.id, "network")
+
+        igws = [g for g in all_pages(net.list_internet_gateways, comp, vcn_id=vcn.id)
+                if g.lifecycle_state in ("AVAILABLE", "PROVISIONING")]
+        if igws:
+            igw = igws[0]
+        else:
+            igw = net.create_internet_gateway(oci.core.models.CreateInternetGatewayDetails(
+                compartment_id=comp, vcn_id=vcn.id, is_enabled=True, display_name=NET_IGW)).data
+        igw = wait_available(net.get_internet_gateway, igw.id, "internet gateway")
+
+        rt = net.get_route_table(vcn.default_route_table_id).data
+        rules = list(rt.route_rules or [])
+        if not any(r.destination == "0.0.0.0/0" for r in rules):
+            rules.append(oci.core.models.RouteRule(destination="0.0.0.0/0",
+                                                   destination_type="CIDR_BLOCK",
+                                                   network_entity_id=igw.id))
+            net.update_route_table(rt.id, oci.core.models.UpdateRouteTableDetails(route_rules=rules))
+
+        subs = [x for x in all_pages(net.list_subnets, comp, vcn_id=vcn.id)
+                if x.lifecycle_state in ("AVAILABLE", "PROVISIONING") and not x.prohibit_public_ip_on_vnic]
+        if subs:
+            sn = subs[0]
+        else:
+            # The VCN's default security list already allows SSH (port 22) in and all traffic out.
+            sn = net.create_subnet(oci.core.models.CreateSubnetDetails(
+                compartment_id=comp, vcn_id=vcn.id, cidr_block="10.0.0.0/24",
+                display_name=NET_SUBNET, dns_label="public", prohibit_public_ip_on_vnic=False,
+                route_table_id=vcn.default_route_table_id,
+                security_list_ids=[vcn.default_security_list_id])).data
+        sn = wait_available(net.get_subnet, sn.id, "public subnet")
+    except oci.exceptions.ServiceError as e:
+        if e.status in (401, 403, 404) or e.code == "LimitExceeded" or (e.status == 400 and e.code != "TooManyRequests"):
+            raise ConfigError(f"Could not create a public network automatically ({e.status} {e.code}: "
+                              f"{e.message}). In the Oracle console open Networking > Virtual cloud networks > "
+                              "Start VCN Wizard > 'Create VCN with Internet Connectivity', then it carries on.")
+        raise
+    log.info("Public network ready: %s.", NET_SUBNET)
+    return sn
+
+
+def pick_subnet(o, s, comp, create=True):
     if s["subnet_id"]:
         sn = o.network.get_subnet(s["subnet_id"]).data
     else:
         subs = [x for x in all_pages(o.network.list_subnets, comp)
                 if x.lifecycle_state == "AVAILABLE" and not x.prohibit_public_ip_on_vnic]
         if not subs:
-            raise ConfigError("No public subnet found in the compartment. In the Oracle console open "
-                              "Networking > Virtual cloud networks > Start VCN Wizard > "
-                              "'Create VCN with Internet Connectivity', then run again.")
+            if s["auto_network"].lower() not in ("yes", "true", "1"):
+                raise ConfigError("No public subnet found in the compartment. In the Oracle console open "
+                                  "Networking > Virtual cloud networks > Start VCN Wizard > "
+                                  "'Create VCN with Internet Connectivity', then run again.")
+            if not create:
+                log.info("No public network yet. A normal run creates one automatically.")
+                return None
+            return create_network(o, comp)
         subs.sort(key=lambda x: x.availability_domain is not None)  # regional subnets first
         sn = subs[0]
     if sn.prohibit_public_ip_on_vnic:
@@ -330,7 +412,7 @@ def public_ip(o, comp, instance_id):
 
 # -------------------------------------------------------------- preparation --
 
-def prepare(o, s):
+def prepare(o, s, check=False):
     """Validate everything once. Raises ConfigError for things a restart won't fix."""
     try:
         subs = o.identity.list_region_subscriptions(o.tenancy).data
@@ -349,8 +431,8 @@ def prepare(o, s):
     if s["ads"]:
         ads = [a for a in ads if any(a.endswith(x) or a == x for x in s["ads"])] or ads
 
-    subnet = pick_subnet(o, s, comp)
-    if subnet.availability_domain:  # AD-specific subnet only works in its own AD
+    subnet = pick_subnet(o, s, comp, create=not check)
+    if subnet and subnet.availability_domain:  # AD-specific subnet only works in its own AD
         log.warning("Subnet %s only covers %s; other ADs will be skipped. A regional subnet "
                     "lets the script try every AD.", subnet.display_name, subnet.availability_domain)
         ads = [subnet.availability_domain]
@@ -380,11 +462,13 @@ def prepare(o, s):
     except oci.exceptions.ServiceError as e:
         log.warning("Could not check storage use (%s); using %s GB boot volume.", e.code, boot)
 
-    plan = {"compartment": comp, "ads": ads, "subnet": subnet.id, "subnet_name": subnet.display_name,
+    sn_id = subnet.id if subnet else None
+    sn_name = subnet.display_name if subnet else "(created on the first normal run)"
+    plan = {"compartment": comp, "ads": ads, "subnet": sn_id, "subnet_name": sn_name,
             "image": image_id, "image_name": image_name, "ssh_key": ssh_key, "boot_gb": boot}
-    gha_mask(comp, subnet.id, *{a.split(":")[0] for a in ads if ":" in a})
+    gha_mask(comp, sn_id, *{a.split(":")[0] for a in ads if ":" in a})
     log.info("Home region %s | ADs: %s", o.region, ", ".join(ad_short(a) for a in ads))
-    log.info("Subnet: %s | Image: %s | Boot volume: %s GB", subnet.display_name, image_name, boot)
+    log.info("Subnet: %s | Image: %s | Boot volume: %s GB", sn_name, image_name, boot)
     log.info("Sizes to try: %s", ", ".join(f"{a:g} OCPU/{b:g} GB" for a, b in s["shapes"]))
     return plan
 
@@ -400,8 +484,11 @@ def report_existing(o, s, plan, insts, newly_created):
     body = (f"Name: {i.display_name}\nState: {i.lifecycle_state}\nSize: {size}\n"
             f"AD: {ad_short(i.availability_domain)}\nPublic IP: {ip or 'not assigned yet'}\n"
             f"SSH: ssh ubuntu@{ip or '<ip>'}\nInstance OCID: {i.id}")
+    if newly_created and os.environ.get("MADE_SSH_KEY") == "yes":
+        body += ("\nSSH key: this run made it. Download the locked key from the run's Artifacts and "
+                 "unlock it with your Oracle API key (see the README).")
     log.info("A1 instance %s:\n%s", "CREATED" if newly_created else "already exists", body)
-    write_state(s, claimed=True, instance_id=i.id, public_ip=ip, size=size)
+    write_state(s, claimed=True, created_now=bool(newly_created), instance_id=i.id, public_ip=ip, size=size)
     gha_note("notice", f"Server {'created' if newly_created else 'already exists'}: {size}, "
                        f"state {i.lifecycle_state}. IP is in your alert and in the Oracle console.")
     if newly_created:
@@ -595,7 +682,7 @@ def new_stats():
 
 def run(s, once=False, check=False, duration_min=0.0):
     o = Oci(s)
-    plan = prepare(o, s)
+    plan = prepare(o, s, check=check)
     if check:
         insts = existing_a1(o, plan["compartment"])
         log.info("Settings look good. Existing A1 instances: %d", len(insts))
@@ -723,6 +810,18 @@ def main():
         if s["error_alerts"].lower() in ("yes", "true", "1"):
             send_alert(s, "Oracle A1 claimer needs a fix", f"It keeps retrying, but this must be fixed first:\n{e}")
         return 2
+    except oci.exceptions.ServiceError as e:
+        if e.status == 429 or e.status >= 500:
+            log.warning("Oracle is busy (%s %s). Trying again next run.", e.status, e.code)
+            write_summary(s, "trying")
+            return 0
+        log.exception("Unexpected Oracle error: %s", e)
+        return 1
+    except (oci.exceptions.RequestException, oci.exceptions.ConnectTimeout,
+            requests.exceptions.RequestException, ConnectionError, TimeoutError) as e:
+        log.warning("Network problem talking to Oracle (%s). Trying again next run.", type(e).__name__)
+        write_summary(s, "trying")
+        return 0
     except Exception as e:
         log.exception("Unexpected error: %s", e)
         return 1

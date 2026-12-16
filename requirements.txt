@@ -1,1 +1,2 @@
 oci>=2.130
+cryptography>=41

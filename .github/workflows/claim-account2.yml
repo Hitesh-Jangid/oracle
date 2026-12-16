@@ -7,7 +7,9 @@
 # Secrets for Account 2 (repo Settings > Secrets and variables > Actions):
 #   OCI_CONFIG_2      the "Configuration file preview" text from Oracle, pasted as-is
 #   OCI_KEY_2         the full text of Account 2's private key .pem file
-#   SSH_PUBLIC_KEY_2  the SSH public key for logging in to Account 2's server
+# Optional:
+#   SSH_PUBLIC_KEY_2  your own SSH public key. Leave it out and the run makes a
+#                     key for you, locked so only your Oracle key can open it.
 # Optional alerts, shared by both accounts: TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID, or NTFY_TOPIC
 name: claim-account2
 
@@ -55,19 +57,27 @@ jobs:
           fail() { echo "::error title=$ACCOUNT needs a fix::$1"; printf '## %s: needs a fix\n\n**What to fix:** %s\n' "$ACCOUNT" "$1" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
           [ -n "$OCI_CONFIG" ] || fail "Secret OCI_CONFIG_2 is missing. Paste the Configuration file preview from Oracle."
           [ -n "$OCI_KEY" ] || fail "Secret OCI_KEY_2 is missing. Paste the whole .pem private key."
-          [ -n "$SSH_PUBLIC_KEY" ] || fail "Secret SSH_PUBLIC_KEY_2 is missing. Paste your ssh-ed25519 or ssh-rsa public key."
           for k in user fingerprint tenancy region; do
             v=$(printf '%s\n' "$OCI_CONFIG" | sed -n "s/^[[:space:]]*$k[[:space:]]*=[[:space:]]*//p" | head -1 | tr -d '\r')
             [ -n "$v" ] || fail "OCI_CONFIG_2 has no '$k=' line. Copy the preview again; each setting must be on its own line."
             [ "$k" = region ] || echo "::add-mask::$v"
           done
           printf '%s' "$OCI_KEY" | grep -q "PRIVATE KEY" || fail "OCI_KEY_2 is not a private key. It must include the -----BEGIN PRIVATE KEY----- line. (Did you paste the public key?)"
-          case "$SSH_PUBLIC_KEY" in ssh-*|ecdsa-*) ;; *) fail "SSH_PUBLIC_KEY_2 must start with ssh-ed25519, ssh-rsa or ecdsa-. Paste the .pub file, not the private key." ;; esac
+          if [ -n "$SSH_PUBLIC_KEY" ]; then
+            case "$SSH_PUBLIC_KEY" in ssh-*|ecdsa-*) ;; *) fail "SSH_PUBLIC_KEY_2 must start with ssh-ed25519, ssh-rsa or ecdsa-. Paste the .pub file, not the private key." ;; esac
+          fi
           mkdir -p ~/.oci ~/.ssh
           printf '%s\n' "$OCI_CONFIG" | tr -d '\r' | sed 's#^[[:space:]]*key_file[[:space:]]*=.*#key_file=~/.oci/oci_api_key.pem#' > ~/.oci/config
           grep -q '^key_file' ~/.oci/config || echo 'key_file=~/.oci/oci_api_key.pem' >> ~/.oci/config
           printf '%s\n' "$OCI_KEY" | tr -d '\r' > ~/.oci/oci_api_key.pem
-          printf '%s\n' "$SSH_PUBLIC_KEY" | tr -d '\r' > ~/.ssh/id.pub
+          if [ -n "$SSH_PUBLIC_KEY" ]; then
+            printf '%s\n' "$SSH_PUBLIC_KEY" | tr -d '\r' > ~/.ssh/id.pub
+            echo "Using your SSH key from the secret."
+          else
+            ssh-keygen -q -t ed25519 -N "" -C oracle-a1 -f ~/.ssh/id
+            echo "MADE_SSH_KEY=yes" >> "$GITHUB_ENV"
+            echo "No SSH key secret, so this run made one. If the server is created now, the key is saved locked to this run."
+          fi
           chmod 600 ~/.oci/config ~/.oci/oci_api_key.pem
           echo "Secrets for $ACCOUNT look complete."
 
@@ -100,6 +110,9 @@ jobs:
           if grep -q '"claimed": true' a1-claim-data/state.json 2>/dev/null; then
             echo "claimed=true" >> "$GITHUB_OUTPUT"
           fi
+          if grep -q '"created_now": true' a1-claim-data/state.json 2>/dev/null; then
+            echo "created_now=true" >> "$GITHUB_OUTPUT"
+          fi
           exit 0
 
       - name: Save Account 2 counters
@@ -108,6 +121,20 @@ jobs:
         with:
           path: a1-claim-data/counters.json
           key: a1-counters-2-${{ github.run_id }}
+
+      - name: Lock the SSH key this run made
+        if: steps.claim.outputs.created_now == 'true' && env.MADE_SSH_KEY == 'yes'
+        run: |
+          python key_box.py lock ~/.ssh/id ~/.oci/oci_api_key.pem oracle-ssh-key-account2.locked
+          printf '\n### SSH key\nThis run made your SSH key. Download **oracle-ssh-key-account2** under Artifacts below, then unlock it with your Oracle API key (README, "Log in to your server"). It is kept for 90 days.\n' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save the locked SSH key
+        if: steps.claim.outputs.created_now == 'true' && env.MADE_SSH_KEY == 'yes'
+        uses: actions/upload-artifact@v4
+        with:
+          name: oracle-ssh-key-account2
+          path: oracle-ssh-key-account2.locked
+          retention-days: 90
 
       - name: Switch this workflow off (server created)
         if: steps.claim.outputs.claimed == 'true'

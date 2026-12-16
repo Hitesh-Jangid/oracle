@@ -22,36 +22,22 @@ survives network errors, and checks before every try so it never makes two serve
 
 - Your own Oracle Cloud Free Tier account (you sign in to its **home region**).
 - A free GitHub account.
-- 15 minutes.
+- 10 minutes.
 
-## Step 1: Make an SSH key (to log in to the server later)
+**You add only two secrets per account.** Everything else is found or made
+automatically on each run: the root compartment, every availability domain, the
+newest Ubuntu 24.04 ARM image, a free public network (if you don't have one),
+and an SSH key (if you don't give one).
 
-**Windows (PowerShell):**
-
-```powershell
-ssh-keygen -t ed25519
-Get-Content $env:USERPROFILE\.ssh\id_ed25519.pub
-```
-
-**Linux or Mac:**
-
-```bash
-ssh-keygen -t ed25519
-cat ~/.ssh/id_ed25519.pub
-```
-
-Press Enter at each question. Copy the one line it prints (starts with
-`ssh-ed25519`). That is your **SSH public key**. Keep the other file
-(`id_ed25519`, no .pub) private.
-
-## Step 2: Make an API key in Oracle
+## Step 1: Make an API key in Oracle
 
 1. Sign in at cloud.oracle.com.
 2. Click the profile icon (top right), then **My profile**.
 3. Open **API keys** (newer consoles put it under the **Tokens and keys** tab),
    then **Add API key**.
 4. Pick **Generate API key pair**, click **Download private key** (a `.pem`
-   file), then **Add**.
+   file), then **Add**. Keep this `.pem` safe: you also need it later to unlock
+   your SSH key.
 5. Oracle now shows a **Configuration file preview**. Copy all of it. It looks like:
 
    ```ini
@@ -66,61 +52,50 @@ Press Enter at each question. Copy the one line it prints (starts with
    Leave the `key_file` line as it is; the workflow fixes it. The `region` must be
    your home region (the script checks this and tells you if it is wrong).
 
-## Step 3: Make sure you have a public network
-
-In Oracle, open **Networking > Virtual cloud networks**.
-If the list is empty: **Start VCN Wizard > Create VCN with Internet
-Connectivity**, keep the defaults, and create it. The script finds the public
-subnet and the newest Ubuntu ARM image by itself, so you don't need any OCIDs.
-
-## Step 4: Two accounts, one repo
-
-This repo runs **two separate workflows**, one per Oracle account:
-
-- **claim-account1** uses only the secrets ending in `_1`.
-- **claim-account2** uses only the secrets ending in `_2`.
-
-Each runs every 5 minutes in its own home region and asks for exactly
-**2 OCPU / 12 GB on Ubuntu 24.04 (ARM)**, nothing smaller. It never gives up on its
-own: capacity errors, rate limits, network drops and even settings errors just
-mean "try again next run". When one account gets its server, only that workflow
-switches itself off; the other keeps going. You can use one account or both.
-
-## Step 5: Add the secrets
+## Step 2: Add two secrets per account
 
 In the repo: **Settings > Secrets and variables > Actions > New repository secret**.
-Add each name below exactly as written.
+Add each name exactly as written.
 
 | Secret | What to paste |
 |---|---|
 | `OCI_CONFIG_1` | Account 1's Configuration file preview, whole, as Oracle shows it |
-| `OCI_KEY_1` | Account 1's private key: open the downloaded `.pem` in Notepad and paste everything, including the BEGIN and END lines |
-| `SSH_PUBLIC_KEY_1` | The `ssh-ed25519 ...` line for logging in to Account 1's server |
+| `OCI_KEY_1` | Account 1's private key: open the `.pem` in Notepad and paste everything, including the BEGIN and END lines |
 | `OCI_CONFIG_2` | Account 2's Configuration file preview |
 | `OCI_KEY_2` | Account 2's private key `.pem` text |
-| `SSH_PUBLIC_KEY_2` | The SSH public key for Account 2's server (can be the same key, or your friend's own) |
-| `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` or `NTFY_TOPIC` | Optional, shared alert. Each alert starts with [Account 1] or [Account 2] |
 
-**About the `key_file` line:** leave it exactly as Oracle shows it
-(`key_file=<path to your private keyfile> # TODO`). The workflow replaces that line
-with the right path when it runs, so you never edit it.
+Optional extras:
 
-**Make sure the config preview and the `.pem` are from the same API key.**
-The fingerprint in the preview must match the key you downloaded with it.
+| Secret | What it does |
+|---|---|
+| `SSH_PUBLIC_KEY_1`, `SSH_PUBLIC_KEY_2` | Your own SSH public key (`ssh-ed25519 ...`). Leave out and the run makes one for you (see "Log in to your server"). |
+| `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`, or `NTFY_TOPIC` | Alerts on your phone. Each starts with [Account 1] or [Account 2]. |
 
-**About your friend's account:** their private key will sit in your repo's
-secrets, and whoever controls this repo could use it. Ask them first. A cleaner
-way is to add them as a collaborator (**Settings > Collaborators > Add people**)
-so they paste `OCI_CONFIG_2`, `OCI_KEY_2` and `SSH_PUBLIC_KEY_2` themselves.
-Never paste a private key into a chat or a file in the repo.
+**Make sure each config preview and `.pem` come from the same API key.** The
+fingerprint in the preview must match the key you downloaded with it.
 
-## Step 6: Turn it on and check it
+**Two accounts, two separate workflows.** `claim-account1` uses only the `_1`
+secrets and `claim-account2` only the `_2` secrets. Each runs every 5 minutes in
+its own home region and asks for exactly **2 OCPU / 12 GB on Ubuntu 24.04 (ARM)**,
+nothing smaller. When one gets its server, only that workflow switches off; the
+other keeps going. Using just one account? Leave the other's secrets out and
+switch its workflow off (Actions > the workflow > ... > Disable workflow).
+
+**About your friend's account:** GitHub only lets the repo owner add secrets to a
+personal repo, so their private key would have to reach you, and whoever controls
+this repo could use it. Ask them first, and never send a private key through a
+chat. The cleaner way: your friend makes their own copy of this repo in their own
+GitHub account (**Fork**, then open its Actions tab and enable workflows), adds their own `OCI_CONFIG_1`
+and `OCI_KEY_1` there, and disables `claim-account2` in their copy.
+
+## Step 3: Turn it on and check it
 
 1. Open the **Actions** tab. If GitHub asks, click to enable workflows.
 2. First check the settings without creating anything: click
    **claim-account1 > Run workflow**, tick **Only check the settings**, and run it.
-   Do the same for **claim-account2**. A green run means the key, region,
-   network and Ubuntu image are all fine. A red run names the exact secret or
+   Do the same for **claim-account2**. A green run means the key, region and
+   Ubuntu image are fine (a missing network is fine too: the first normal run
+   creates it). A red run names the exact secret or
    setting to fix.
 3. Then click **Run workflow** again on each, without the tick. From now on both
    run by themselves every 5 minutes (GitHub sometimes starts scheduled jobs a
@@ -152,11 +127,30 @@ and look at its **Summary** page. It shows a small table like this:
 The run log never prints your OCIDs, fingerprint, IP or private key. GitHub
 hides them as `***`, because this repo's logs are public.
 
-## Step 7: When it works
+## Log in to your server
 
-- You get the alert with the server's public IP, and the workflow switches
-  itself off. The log also shows the IP.
-- Log in: `ssh -i ~/.ssh/id_ed25519 ubuntu@<public-ip>`
+When a server is created you get the alert (if set up), the run's Summary says
+**server ready**, and that account's workflow switches itself off. The public IP
+is in the alert and in the Oracle console (**Compute > Instances**).
+
+- **If you added `SSH_PUBLIC_KEY_N`:** `ssh -i ~/.ssh/id_ed25519 ubuntu@<public-ip>`
+- **If you didn't:** the run that created the server made an SSH key and saved
+  it, locked, under **Artifacts** at the bottom of that run's page
+  (`oracle-ssh-key-accountN`). It is locked with your Oracle API key, so only
+  your `.pem` can open it, which is why it's safe in a public repo. Download and
+  unzip it next to this repo's `key_box.py`, then:
+
+  ```bash
+  python3 -m pip install cryptography
+  python3 key_box.py unlock oracle-ssh-key-account1.locked path/to/your-oracle-key.pem > oracle_ssh_key
+  chmod 600 oracle_ssh_key
+  ssh -i oracle_ssh_key ubuntu@<public-ip>
+  ```
+
+  GitHub keeps it for **90 days**, so download it as soon as you get the alert.
+  Oracle has no way to add a new key to a server you can't log in to, so a lost
+  key means deleting and re-creating the server. To avoid that risk, add
+  `SSH_PUBLIC_KEY_N` before the server is created.
 - Keep the server in use. Oracle can reclaim an Always Free instance that stays
   idle for 7 days (CPU, network and memory all under 20%).
 
@@ -215,7 +209,7 @@ Status is also in `a1-claim-data/state.json` and `a1-claim-data/claim.log`.
 | `OCI config problem ... fingerprint malformed` or a key error | `OCI_CONFIG` or `OCI_KEY` was pasted wrong. Paste them again in full. |
 | `Oracle rejected the API key (401)` | The key isn't added in Oracle, or the .pem doesn't match. Wait a minute after adding a key. |
 | `region ... but your home region is ...` | Change the `region=` line in `OCI_CONFIG` to your home region. |
-| `No public subnet found` | Do Step 3. |
+| `Could not create a public network automatically` | Your account hit its network limit or lacks permission. In Oracle: Networking > Virtual cloud networks > Start VCN Wizard > Create VCN with Internet Connectivity. |
 | `LimitExceeded ... Retrying anyway` | An A1 server may already exist in another compartment, or be stopped or still deleting. Check Compute > Instances; it keeps retrying meanwhile. |
 | `rate limited (429)` | Normal. It waits longer and carries on. |
 | `Secret OCI_KEY_1 is missing` or `is not a private key` | Paste the whole `.pem` private key (with the BEGIN and END lines) into that secret. |
@@ -245,7 +239,9 @@ Status is also in `a1-claim-data/state.json` and `a1-claim-data/claim.log`.
 | Network drop or timeout | Re-checks whether the server got created anyway, then retries. |
 | Oracle accepts, then deletes the new server | Notices and keeps trying. |
 | LimitExceeded | Re-checks for an existing server; if none, keeps retrying. |
-| Bad key, wrong region, no public subnet | Logs exactly what to fix, alerts about once an hour, keeps retrying. |
+| No public network | Creates one free network (VCN, internet gateway, route, public subnet) once, named `a1-claim-...`, and reuses it on every later run. |
+| Oracle busy (429 or 5xx) before trying | Counts as "still trying", not as a fault. |
+| Bad key, wrong region | Logs exactly what to fix, alerts about once an hour, keeps retrying. |
 | A server already exists | Never creates a second one; reports it and switches that account off. |
 | Two copies start at once | A lock file lets only one run (Option B). GitHub's concurrency setting does the same. |
 
