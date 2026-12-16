@@ -44,7 +44,6 @@ from email.message import EmailMessage
 
 try:
     import oci
-    import requests
 except ImportError:  # pragma: no cover
     print("The 'oci' package is missing. Install it with:  python3 -m pip install oci")
     sys.exit(2)
@@ -876,7 +875,7 @@ def main():
         log.exception("Unexpected Oracle error: %s", e)
         return 1
     except (oci.exceptions.RequestException, oci.exceptions.ConnectTimeout,
-            requests.exceptions.RequestException, ConnectionError, TimeoutError) as e:
+            ConnectionError, TimeoutError) as e:
         log.warning("Network problem talking to Oracle (%s). Trying again next run.", type(e).__name__)
         write_summary(s, "trying")
         return 0
