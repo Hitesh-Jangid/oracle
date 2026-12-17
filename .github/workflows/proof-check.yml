@@ -1,0 +1,79 @@
+# One-off proof check for one account. Creates nothing.
+# Shows the exact setup every normal run sends, asks Oracle's own capacity report
+# whether 2 OCPU / 12 GB is free right now, and sends two deliberately wrong launch
+# requests that Oracle must refuse, to show other errors would be reported.
+# Run it from Actions > proof-check > Run workflow, then read the run's Summary.
+name: proof-check
+
+on:
+  workflow_dispatch:
+    inputs:
+      account:
+        description: "Which account (1 or 2)"
+        type: choice
+        options: ["1", "2"]
+        default: "1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: proof-check-${{ inputs.account }}
+  cancel-in-progress: false
+
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ACCOUNT: "Account ${{ inputs.account }}"
+      A1_LABEL: "Account ${{ inputs.account }}"
+      A1_SSH_KEY_FILE: ~/.ssh/id.pub
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Oracle SDK
+        run: pip install -r requirements.txt
+
+      - name: Check and write the secrets
+        env:
+          OCI_CONFIG: ${{ secrets[format('OCI_CONFIG_{0}', inputs.account)] }}
+          OCI_KEY: ${{ secrets[format('OCI_KEY_{0}', inputs.account)] }}
+          SSH_PUBLIC_KEY: ${{ secrets[format('SSH_PUBLIC_KEY_{0}', inputs.account)] }}
+        run: |
+          fail() { echo "::error title=$ACCOUNT needs a fix::$1"; printf '## %s: needs a fix\n\n**What to fix:** %s\n' "$ACCOUNT" "$1" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+          [ -n "$OCI_CONFIG" ] || fail "Secret OCI_CONFIG_${{ inputs.account }} is missing. Paste the Configuration file preview from Oracle."
+          [ -n "$OCI_KEY" ] || fail "Secret OCI_KEY_${{ inputs.account }} is missing. Paste the whole .pem private key."
+          for k in user fingerprint tenancy region; do
+            v=$(printf '%s\n' "$OCI_CONFIG" | sed -n "s/^[[:space:]]*$k[[:space:]]*=[[:space:]]*//p" | head -1 | tr -d '\r')
+            [ -n "$v" ] || fail "OCI_CONFIG_${{ inputs.account }} has no '$k=' line. Copy the preview again; each setting must be on its own line."
+            echo "::add-mask::$v"
+            [ "$k" = region ] && echo "::add-mask::$(printf '%s' "$v" | tr '[:lower:]' '[:upper:]')"
+          done
+          printf '%s' "$OCI_KEY" | grep -q "PRIVATE KEY" || fail "OCI_KEY_${{ inputs.account }} is not a private key. It must include the -----BEGIN PRIVATE KEY----- line. (Did you paste the public key?)"
+          if [ -n "$SSH_PUBLIC_KEY" ]; then
+            case "$SSH_PUBLIC_KEY" in ssh-*|ecdsa-*) ;; *) fail "SSH_PUBLIC_KEY_${{ inputs.account }} must start with ssh-ed25519, ssh-rsa or ecdsa-. Paste the .pub file, not the private key." ;; esac
+          fi
+          mkdir -p ~/.oci ~/.ssh
+          printf '%s\n' "$OCI_CONFIG" | tr -d '\r' | sed 's#^[[:space:]]*key_file[[:space:]]*=.*#key_file=~/.oci/oci_api_key.pem#' > ~/.oci/config
+          grep -q '^key_file' ~/.oci/config || echo 'key_file=~/.oci/oci_api_key.pem' >> ~/.oci/config
+          printf '%s\n' "$OCI_KEY" | tr -d '\r' > ~/.oci/oci_api_key.pem
+          if [ -n "$SSH_PUBLIC_KEY" ]; then
+            printf '%s\n' "$SSH_PUBLIC_KEY" | tr -d '\r' > ~/.ssh/id.pub
+            echo "Using your SSH key from the secret."
+          else
+            ssh-keygen -q -t ed25519 -N "" -C oracle-a1 -f ~/.ssh/id
+            echo "MADE_SSH_KEY=yes" >> "$GITHUB_ENV"
+            echo "A1_SSH_PRIVATE_KEY_FILE=$HOME/.ssh/id" >> "$GITHUB_ENV"
+            echo "No SSH key secret, so this run made one. If the server is created now, the key is saved locked to this run."
+          fi
+          chmod 600 ~/.oci/config ~/.oci/oci_api_key.pem
+          echo "Secrets for $ACCOUNT look complete."
+
+      - name: Proof check (creates nothing)
+        run: python tools/proof_check.py
