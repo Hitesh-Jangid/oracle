@@ -12,6 +12,7 @@
 """
 import os
 import sys
+import time
 import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -90,6 +91,7 @@ def main():
     say(f"- Shape that doesn't exist (VM.Standard.A1.DoesNotExist): "
         f"{bad_launch(o, plan, ad, 'VM.Standard.A1.DoesNotExist', plan['image'])}")
     fake_image = "ocid1.image.oc1..aaaaaaaa" + "doesnotexist" * 4
+    time.sleep(60)  # Oracle limits launch requests per tenant; space them out
     say(f"- Image id that doesn't exist: {bad_launch(o, plan, ad, m.SHAPE, fake_image)}")
     path = os.environ.get("GITHUB_STEP_SUMMARY")
     if path:
