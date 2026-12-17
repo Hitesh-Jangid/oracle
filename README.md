@@ -117,10 +117,14 @@ and look at its **Summary** page. It shows a small table like this:
 - **Green run, "still trying (normal)":** everything is set up right. Oracle simply has
   no free A1 space yet. It keeps going on its own.
 - **Red run, "needs a fix":** the summary says exactly what to fix (a secret, the
-  region, the network). It keeps retrying every 5 minutes until you fix it.
-  GitHub also emails you about failed runs.
-- **"server ready":** the summary says so, you get the alert with the IP, and
-  that account's workflow switches itself off. The other account keeps going.
+  region, the network). After the same problem three runs in a row, it checks
+  every 30 minutes instead of every few, until you fix it. GitHub also emails you
+  about failed runs.
+- **"server being set up":** Oracle accepted the request. The next run checks that
+  the server is really running before anything switches off.
+- **"server ready":** the server is confirmed running (or stopped by you). The
+  summary says so, you get one alert with the IP, and that account's workflow
+  switches itself off. The other account keeps going.
 - **Daily "still trying" alert:** if you set up Telegram or ntfy, each account
   sends one short message a day (about 8:30 AM India time) with its total tries,
   so you know it's alive even when nothing changes.
@@ -130,7 +134,9 @@ hides them as `***`, because this repo's logs are public.
 
 ## It keeps going on its own
 
-Three things keep it running without you:
+Each account works toward one goal: one free 2 OCPU / 12 GB Ubuntu server that
+Oracle shows as running. Until it sees that, it keeps going. These keep it running
+without you:
 
 - **The 5-minute timer** on each account's workflow. GitHub's timer is sometimes
   late, and on some new repos it takes hours to start.
@@ -146,6 +152,10 @@ Three things keep it running without you:
   for 45 days, it makes one tiny "keep-alive" commit, because GitHub pauses
   timers in public repos after 60 quiet days. Once both servers exist, it
   switches itself off.
+- **The accounts watch each other:** every run also checks the other account and
+  the watchdog. If the other account has had no run for 20 minutes, or the
+  watchdog none for 90 minutes, it starts them. It only starts runs; the two
+  accounts never share secrets or settings.
 
 A failed run never switches anything off. Only a created server does, and only
 for its own account. Each account's runs queue one at a time, every run has a
@@ -268,11 +278,12 @@ Status is also in `a1-claim-data/state.json` and `a1-claim-data/claim.log`.
 | Missing or wrongly pasted secret | Caught before Oracle is even called, with the secret's name and a plain fix. |
 | Network drop or timeout | Re-checks whether the server got created anyway, then retries. |
 | Oracle accepts, then deletes the new server | Notices and keeps trying. |
+| Oracle accepts, but the server is still being set up | Saves the new SSH key at once, then the next run checks it is running before switching off. Never launches a second one meanwhile. |
 | LimitExceeded | Re-checks for an existing server; if none, keeps retrying. |
 | No public network | Creates one free network (VCN, internet gateway, route, public subnet) once, named `a1-claim-...`, and reuses it on every later run. |
 | Oracle busy (429 or 5xx) before trying | Counts as "still trying", not as a fault. |
-| Bad key, wrong region | Logs exactly what to fix, alerts about once an hour, keeps retrying. |
-| A server already exists | Never creates a second one; reports it and switches that account off. |
+| Bad key, wrong region | Logs exactly what to fix, alerts about once an hour, keeps retrying: every few minutes at first, then every 30 minutes after three runs in a row with the same problem. |
+| A server already exists | Never creates a second one; reports it and switches that account off once it is past "being set up". |
 | Two copies start at once | A lock file lets only one run (Option B). GitHub's concurrency setting does the same. |
 
 ## Good to know

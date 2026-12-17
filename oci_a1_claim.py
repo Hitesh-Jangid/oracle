@@ -132,6 +132,8 @@ def load_settings(path):
         "ads": [a.strip() for a in get("instance", "availability_domains").split(",") if a.strip()],
         "interval": float(get("retry", "interval_seconds", "60") or 60),
         "min_gap": float(get("retry", "min_gap_seconds", "") or -1),
+        "running_wait": float(get("retry", "running_wait_seconds", "240") or 240),
+        "config_retry": float(get("retry", "settings_error_retry_seconds", "1800") or 1800),
         "jitter": float(get("retry", "jitter", "0.25") or 0.25),
         "gap": float(get("retry", "seconds_between_attempts", "5") or 5),
         "max_backoff": float(get("retry", "max_backoff_seconds", "900") or 900),
@@ -514,8 +516,24 @@ def save_locked_ssh_key(o, s, inst):
 
 # ------------------------------------------------------------------ claiming --
 
+_KEY_SAVED_WHERE = ""
+
+
 def report_existing(o, s, plan, insts, newly_created):
+    """Report a server that exists. Returns True only when Oracle shows it past
+    PROVISIONING (running, starting or stopped), so the goal is really met; False
+    while Oracle is still setting it up (it can still be terminated for lack of
+    capacity, so the workflow stays on); None if it is gone after all."""
+    global _KEY_SAVED_WHERE
     i = insts[0]
+    try:
+        i = o.compute.get_instance(i.id).data  # fresh state, not the list's copy
+    except Exception as e:
+        log.warning("Could not re-read the server's state (%s); using the listed one.", e)
+    if i.lifecycle_state not in ALIVE_STATES:
+        log.warning("The server is now %s, so the goal isn't met. Trying again.", i.lifecycle_state)
+        return None
+    confirmed = i.lifecycle_state != "PROVISIONING"
     ip = public_ip(o, plan["compartment"], i.id)
     for _ in range(6 if newly_created and not ip else 0):  # the IP can lag RUNNING a little
         time.sleep(10)
@@ -527,15 +545,25 @@ def report_existing(o, s, plan, insts, newly_created):
             f"AD: {ad_short(i.availability_domain)}\nPublic IP: {ip or 'not assigned yet'}\n"
             f"SSH: ssh ubuntu@{ip or '<ip>'}\nInstance OCID: {i.id}")
     if newly_created and os.environ.get("MADE_SSH_KEY") == "yes":
-        where = save_locked_ssh_key(o, s, i)
+        where = _KEY_SAVED_WHERE or save_locked_ssh_key(o, s, i)
+        _KEY_SAVED_WHERE = where
         body += ("\nSSH key: made for you and saved locked " + where +
                  ". Unlock it with your Oracle API key (see the README).")
     log.info("A1 instance %s:\n%s", "CREATED" if newly_created else "already exists", body)
-    write_state(s, claimed=True, created_now=bool(newly_created), instance_id=i.id, public_ip=ip, size=size)
+    write_state(s, claimed=confirmed, created_now=bool(newly_created), instance_id=i.id,
+                public_ip=ip, size=size, lifecycle=i.lifecycle_state)
+    if not confirmed:
+        log.info("The server is still being set up by Oracle. This workflow stays on, and the next "
+                 "run checks again. It never launches a second one while this one exists.")
+        gha_note("notice", f"Server is being set up ({size}). The next run confirms it is running.")
+        return False
     gha_note("notice", f"Server {'created' if newly_created else 'already exists'}: {size}, "
                        f"state {i.lifecycle_state}. IP is in your alert and in the Oracle console.")
-    if newly_created:
+    # Alert once per server, even when an earlier run launched it.
+    if load_counters(s).get("alerted_instance") != i.id:
         send_alert(s, "Oracle free ARM server created", body)
+        save_counters(s, new_stats(), alerted_instance=i.id)
+    return True
 
 
 def wait_until_running(o, instance_id, limit=600):
@@ -571,13 +599,19 @@ def try_launch(o, s, plan, ad, ocpus, mem):
                                      retry_strategy=NO_RETRY).data
 
 
+def _goal(confirmed):
+    """Map report_existing's answer to a pass result."""
+    return {True: "claimed", False: "provisioning", None: "capacity"}[confirmed]
+
+
 def one_pass(o, s, plan, stats):
     """Try every AD x size once. Returns 'claimed', 'capacity', 'ratelimited' or 'error'."""
     # Never create a second one: check right before trying.
     insts = existing_a1(o, plan["compartment"])
     if insts:
-        report_existing(o, s, plan, insts, newly_created=False)
-        return "claimed"
+        r = report_existing(o, s, plan, insts, newly_created=False)
+        if r is not None:
+            return _goal(r)
 
     ads = plan["ads"][:]
     random.shuffle(ads)
@@ -592,13 +626,20 @@ def one_pass(o, s, plan, stats):
             try:
                 inst = try_launch(o, s, plan, ad, ocpus, mem)
                 log.info("Launch accepted in %s (%s). Waiting for RUNNING...", label, inst.id)
-                state = wait_until_running(o, inst.id)
+                write_state(s, claimed=False, launched=inst.id, created_now=True)
+                if os.environ.get("MADE_SSH_KEY") == "yes":
+                    # Save the new SSH key right away, before waiting, so it's kept even
+                    # if this run is cut short while Oracle sets the server up.
+                    global _KEY_SAVED_WHERE
+                    _KEY_SAVED_WHERE = save_locked_ssh_key(o, s, inst)
+                state = wait_until_running(o, inst.id, limit=s["running_wait"])
                 if state in ("TERMINATING", "TERMINATED"):
                     log.warning("Oracle accepted the launch but then terminated it (capacity). Continuing.")
                     continue
-                insts = existing_a1(o, plan["compartment"]) or [o.compute.get_instance(inst.id).data]
-                report_existing(o, s, plan, insts, newly_created=True)
-                return "claimed"
+                r = report_existing(o, s, plan, [o.compute.get_instance(inst.id).data], newly_created=True)
+                if r is None:
+                    continue
+                return _goal(r)
             except oci.exceptions.ServiceError as e:
                 msg = (e.message or "").strip()
                 if e.status == 429 or e.code == "TooManyRequests":
@@ -617,8 +658,9 @@ def one_pass(o, s, plan, stats):
                     log.warning("[%s] LimitExceeded: %s", label, msg)
                     insts = existing_a1(o, plan["compartment"])
                     if insts:
-                        report_existing(o, s, plan, insts, newly_created=True)
-                        return "claimed"
+                        r = report_existing(o, s, plan, insts, newly_created=True)
+                        if r is not None:
+                            return _goal(r)
                     log.warning("No A1 instance visible in this compartment. If you have one in "
                                 "another compartment (or a stopped one), this will keep failing; "
                                 "check Compute > Instances. Retrying anyway.")
@@ -645,8 +687,9 @@ def one_pass(o, s, plan, stats):
                 try:
                     insts = existing_a1(o, plan["compartment"])
                     if insts:
-                        report_existing(o, s, plan, insts, newly_created=True)
-                        return "claimed"
+                        r = report_existing(o, s, plan, insts, newly_created=True)
+                        if r is not None:
+                            return _goal(r)
                 except Exception:
                     pass
                 return result
@@ -693,7 +736,13 @@ def write_summary(s, outcome, stats=None, totals=None, plan_region="", fix=""):
         return
     who = s.get("label") or "Oracle A1"
     lines = [f"## {who}: " + {"trying": "still trying (normal)", "claimed": "server ready",
-                                "needs_fix": "needs a fix", "checked": "settings OK"}[outcome], ""]
+                                "needs_fix": "needs a fix", "checked": "settings OK",
+                                "provisioning": "server being set up"}[outcome], "",
+             "**Goal:** one Always Free server, 2 OCPU / 12 GB, Ubuntu 24.04 ARM. "
+             + ("Met." if outcome == "claimed" else "Not met yet, so it keeps going."), ""]
+    if outcome == "provisioning":
+        lines += ["Oracle accepted the request and is setting the server up. The next run checks "
+                  "that it is running before this workflow switches itself off."]
     if outcome == "checked":
         lines += ["The API key, home region, public subnet and Ubuntu 24.04 ARM image were all found. "
                   "Nothing was created. Run the workflow again without the tick to start trying."]
@@ -740,6 +789,16 @@ def run(s, once=False, check=False, duration_min=0.0):
             gha_note("notice", f"Pausing about {mins:.0f} min after a rate limit, then trying again.")
             write_summary(s, "trying", new_stats(), load_counters(s), o.region)
             return 0
+        c = load_counters(s)
+        streak = int(c.get("config_error_streak", 0) or 0)
+        since = time.time() - float(c.get("last_config_error_ts", 0) or 0)
+        if streak >= 3 and 0 <= since < s["config_retry"]:
+            mins = (s["config_retry"] - since) / 60
+            log.error("The same settings problem came up %d runs in a row. Checking again in about "
+                      "%.0f minutes instead of every few minutes, so Oracle isn't asked needlessly. "
+                      "Last problem: %s", streak, mins, c.get("last_config_error", "-"))
+            write_summary(s, "needs_fix", fix=c.get("last_config_error", "see the log of an earlier run"))
+            return 2
         # Two runs can start close together (a late timed run plus a self-started one).
         # Keep the gap between asks to at least ~60% of the normal wait, so the pacing holds.
         gap = time.time() - float(load_counters(s).get("last_ask_ts", 0) or 0)
@@ -785,8 +844,12 @@ def run(s, once=False, check=False, duration_min=0.0):
             result = "error"
 
         if result == "claimed":
-            totals = save_counters(s, stats)
+            totals = save_counters(s, stats, config_error_streak=0)
             write_summary(s, "claimed", stats, totals, o.region)
+            return 0
+        if result == "provisioning" and once:
+            totals = save_counters(s, stats, config_error_streak=0)
+            write_summary(s, "provisioning", stats, totals, o.region)
             return 0
 
         write_state(s, claimed=False, attempts=stats["attempts"], passes=passes,
@@ -813,7 +876,7 @@ def run(s, once=False, check=False, duration_min=0.0):
                 extra = {}
                 if result == "ratelimited":
                     extra["cooldown_until"] = time.time() + s["ratelimit_wait"] * random.uniform(0.88, 1.12)
-                totals = save_counters(s, stats, **extra)
+                totals = save_counters(s, stats, config_error_streak=0, **extra)
                 log.info("Run finished (%s): %d attempts this run, %s in total.", result,
                          stats["attempts"], totals.get("total_attempts"))
                 write_summary(s, "trying", stats, totals, o.region)
@@ -878,6 +941,10 @@ def main():
         gha_note("error", f"Needs a fix: {e}")
         write_summary(s, "needs_fix", fix=str(e))
         write_state(s, claimed=False, stopped_reason=str(e))
+        if not args.check:
+            c = load_counters(s)
+            save_counters(s, new_stats(), config_error_streak=int(c.get("config_error_streak", 0) or 0) + 1,
+                          last_config_error_ts=time.time(), last_config_error=str(e)[:300])
         if s["error_alerts"].lower() in ("yes", "true", "1"):
             send_alert(s, "Oracle A1 claimer needs a fix", f"It keeps retrying, but this must be fixed first:\n{e}")
         return 2

@@ -34,7 +34,7 @@ concurrency:
 jobs:
   claim:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 20
     env:
       ACCOUNT: "Account 2"
     steps:
@@ -92,7 +92,7 @@ jobs:
 
       - name: Try to create Account 2's server
         id: claim
-        timeout-minutes: 6
+        timeout-minutes: 9
         env:
           A1_LABEL: Account 2
           A1_SSH_KEY_FILE: ~/.ssh/id.pub
@@ -126,7 +126,7 @@ jobs:
           key: a1-counters-2-${{ github.run_id }}
 
       - name: Save the locked SSH key
-        if: steps.claim.outputs.created_now == 'true' && env.MADE_SSH_KEY == 'yes'
+        if: always() && hashFiles('a1-claim-data/oracle-ssh-key.locked') != ''
         uses: actions/upload-artifact@v4
         with:
           name: oracle-ssh-key-account2
@@ -134,7 +134,7 @@ jobs:
           retention-days: 90
 
       - name: Note where the SSH key is
-        if: steps.claim.outputs.created_now == 'true' && env.MADE_SSH_KEY == 'yes'
+        if: always() && hashFiles('a1-claim-data/oracle-ssh-key.locked') != ''
         run: |
           printf '\n### SSH key\nThis run made your SSH key. A locked copy is under **Artifacts** below (kept 90 days) and in your Oracle account under Storage > Buckets > a1-claim-keys (kept). To unlock it, see "Log in to your server" in the README.\n' >> "$GITHUB_STEP_SUMMARY"
 
@@ -150,10 +150,9 @@ jobs:
           echo "::error title=$ACCOUNT needs a fix::See the summary and log above. It keeps retrying every 5 minutes until fixed."
           exit 1
 
-      # GitHub's 5-minute timer is sometimes late or doesn't start at all. If no
-      # timed run has happened in the last 15 minutes, this run starts the next one
-      # itself about 5 minutes from now, so trying never stops. When the timer
-      # works again, this step sees that and does nothing.
+      # GitHub's 5-minute timer is often late or doesn't start at all, so each run
+      # starts the next one itself, unless another run of this account is already
+      # waiting or running. Trying stops only once the server is confirmed running.
       - name: Start the next run
         if: always() && steps.claim.outputs.claimed != 'true' && inputs.check_only != true
         timeout-minutes: 6
@@ -178,3 +177,40 @@ jobs:
           if [ "$others" -gt 0 ]; then echo "Another run of this account is already waiting or running, so it will carry on."; exit 0; fi
           gh api -X POST "$WF/dispatches" -f ref="${{ github.ref_name }}" -F 'inputs[check_only]=false' \
             && echo "Next run started." || echo "::warning::Could not start the next run; the timer or the watchdog will."
+
+      # The two accounts and the watchdog look after each other: if the other account's
+      # runs have stopped for 20 minutes, or the watchdog hasn't run for 90 minutes,
+      # this run starts them again. It only starts runs; it never shares any settings.
+      - name: Check on the other account and the watchdog
+        if: always() && inputs.check_only != true
+        timeout-minutes: 2
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          revive() {
+            wf="repos/$REPO/actions/workflows/$1"; limit=$2
+            state=$(gh api "$wf" --jq .state 2>/dev/null || echo "")
+            [ "$state" = "active" ] || { echo "$1 is ${state:-unknown}; leaving it alone."; return; }
+            for st in queued in_progress waiting pending requested; do
+              c=$(gh api "$wf/runs?status=$st&per_page=1" --jq '.total_count' 2>/dev/null || echo 0)
+              case "$c" in ""|*[!0-9]*) c=0 ;; esac
+              [ "$c" -gt 0 ] && { echo "$1 has a run $st. Fine."; return; }
+            done
+            last=$(gh api "$wf/runs?per_page=1" --jq '.workflow_runs[0].created_at // ""' 2>/dev/null || echo "")
+            age=999999
+            [ -n "$last" ] && age=$(( $(date -u +%s) - $(date -u -d "$last" +%s) ))
+            if [ "$age" -gt "$limit" ]; then
+              if [ "$1" = "watchdog.yml" ]; then
+                gh api -X POST "$wf/dispatches" -f ref="${{ github.ref_name }}" && echo "Started $1 (last run $((age/60)) min ago)."
+              else
+                gh api -X POST "$wf/dispatches" -f ref="${{ github.ref_name }}" -F 'inputs[check_only]=false' \
+                  && echo "Restarted $1 (last run $((age/60)) min ago)."
+              fi
+            else
+              echo "$1 ran $((age/60)) min ago. Fine."
+            fi
+          }
+          revive claim-account1.yml 1200
+          revive watchdog.yml 5400
