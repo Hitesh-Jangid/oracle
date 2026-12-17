@@ -642,15 +642,18 @@ def one_pass(o, s, plan, stats):
                 return _goal(r)
             except oci.exceptions.ServiceError as e:
                 msg = (e.message or "").strip()
+                # Oracle's own answer, word for word, with its request id (safe to share,
+                # and what Oracle support asks for). No OCIDs or keys are in it.
+                log.info("[%s] Oracle answered HTTP %s %s: %s (opc-request-id: %s)",
+                         label, e.status, e.code, msg or "-", getattr(e, "request_id", None) or "-")
                 if e.status == 429 or e.code == "TooManyRequests":
                     log.warning("[%s] rate limited (429). Backing off.", label)
                     stats["rate_limited"] += 1
                     stats["last_error"] = "TooManyRequests (rate limited)"
                     return "ratelimited"
                 if e.status in (500, 502, 503, 504) or "capacity" in msg.lower():
-                    log.info("[%s] %s", label, msg or e.code)
                     stats["capacity" if "capacity" in msg.lower() else "other"] += 1
-                    stats["last_error"] = msg or e.code
+                    stats["last_error"] = f"HTTP {e.status} {e.code}: {msg or '-'}"
                 elif e.code == "LimitExceeded" or "limit" in msg.lower():
                     # Can happen while an old instance is still terminating, or if an
                     # instance exists somewhere this script can't see. Never create a
