@@ -132,6 +132,17 @@ and look at its **Summary** page. It shows a small table like this:
 The run log never prints your OCIDs, fingerprint, region, IP or private key. GitHub
 hides them as `***`, because this repo's logs are public.
 
+## Check that it's real (proof check)
+
+Actions > **proof-check** > Run workflow, pick the account. It creates nothing.
+Its Summary shows the exact shape, size, image, subnet and availability domains
+every run uses, Oracle's own capacity report for 2 OCPU / 12 GB in each fault
+domain, and Oracle's answers to two deliberately wrong requests (a shape and an
+image that don't exist), which come back as errors other than "out of capacity".
+It sends two launch requests a minute apart, so the next normal try may get a
+"too many requests" answer and pause about 8 minutes. Use it now and then, not
+on a schedule.
+
 ## It keeps going on its own
 
 Each account works toward one goal: one free 2 OCPU / 12 GB Ubuntu server that
