@@ -154,22 +154,27 @@ jobs:
       # timed run has happened in the last 15 minutes, this run starts the next one
       # itself about 5 minutes from now, so trying never stops. When the timer
       # works again, this step sees that and does nothing.
-      - name: Start the next run if GitHub's timer is late
+      - name: Start the next run
         if: always() && steps.claim.outputs.claimed != 'true' && inputs.check_only != true
         timeout-minutes: 6
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          THIS_RUN: ${{ github.run_id }}
         run: |
           WF="repos/$REPO/actions/workflows/claim-account2.yml"
-          last=$(gh api "$WF/runs?event=schedule&per_page=1" --jq '.workflow_runs[0].created_at // ""' || echo "")
-          if [ -n "$last" ] && [ $(( $(date -u +%s) - $(date -u -d "$last" +%s) )) -lt 900 ]; then
-            echo "GitHub's timer is working (last timed run $last). Nothing to do."
-            exit 0
-          fi
-          echo "No timed run in the last 15 minutes, so this run will start the next one."
+          # Wait the normal gap between asks, then start the next run, unless another run of
+          # this account is already waiting or running (for example one from GitHub's timer).
+          # Only a run that is really waiting counts, so a cancelled timed run never breaks the chain.
           sleep $(( 220 + RANDOM % 40 ))
           state=$(gh api "$WF" --jq .state || echo "")
           if [ "$state" != "active" ]; then echo "Workflow is $state, so not starting another run."; exit 0; fi
+          others=0
+          for st in queued in_progress waiting pending requested; do
+            c=$(gh api "$WF/runs?status=$st&per_page=20" --jq "[.workflow_runs[] | select(.id != $THIS_RUN)] | length" || echo 0)
+            case "$c" in ""|*[!0-9]*) c=0 ;; esac
+            others=$(( others + c ))
+          done
+          if [ "$others" -gt 0 ]; then echo "Another run of this account is already waiting or running, so it will carry on."; exit 0; fi
           gh api -X POST "$WF/dispatches" -f ref="${{ github.ref_name }}" -F 'inputs[check_only]=false' \
             && echo "Next run started." || echo "::warning::Could not start the next run; the timer or the watchdog will."

@@ -131,6 +131,7 @@ def load_settings(path):
         "boot_gb": int(get("instance", "boot_volume_gb", "50") or 50),
         "ads": [a.strip() for a in get("instance", "availability_domains").split(",") if a.strip()],
         "interval": float(get("retry", "interval_seconds", "60") or 60),
+        "min_gap": float(get("retry", "min_gap_seconds", "") or -1),
         "jitter": float(get("retry", "jitter", "0.25") or 0.25),
         "gap": float(get("retry", "seconds_between_attempts", "5") or 5),
         "max_backoff": float(get("retry", "max_backoff_seconds", "900") or 900),
@@ -673,6 +674,8 @@ def save_counters(s, stats, **extra):
         c["total_" + k] = c.get("total_" + k, 0) + stats[k]
     if stats["last_error"]:
         c["last_error"] = stats["last_error"]
+    if stats["attempts"]:
+        c["last_ask_ts"] = time.time()
     try:  # write to a temp file, then swap, so a crash never leaves a half-written file
         path = os.path.join(s["data_dir"], "counters.json")
         with open(path + ".tmp", "w", encoding="utf-8") as f:
@@ -735,6 +738,15 @@ def run(s, once=False, check=False, duration_min=0.0):
             log.info("Oracle asked to slow down on an earlier run. Waiting about %.0f more minutes "
                      "before asking again, so the account isn't blocked.", mins)
             gha_note("notice", f"Pausing about {mins:.0f} min after a rate limit, then trying again.")
+            write_summary(s, "trying", new_stats(), load_counters(s), o.region)
+            return 0
+        # Two runs can start close together (a late timed run plus a self-started one).
+        # Keep the gap between asks to at least ~60% of the normal wait, so the pacing holds.
+        gap = time.time() - float(load_counters(s).get("last_ask_ts", 0) or 0)
+        min_gap = s["min_gap"] if s.get("min_gap", -1) >= 0 else s["interval"] * 0.6
+        if 0 <= gap < min_gap:
+            log.info("The last ask was only %.0f seconds ago, so this run skips asking to keep the "
+                     "normal pace. The next run will ask.", gap)
             write_summary(s, "trying", new_stats(), load_counters(s), o.region)
             return 0
     plan = prepare(o, s, check=check)

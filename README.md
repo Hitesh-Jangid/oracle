@@ -134,9 +134,11 @@ Three things keep it running without you:
 
 - **The 5-minute timer** on each account's workflow. GitHub's timer is sometimes
   late, and on some new repos it takes hours to start.
-- **A self-restart:** at the end of each run, if GitHub's timer hasn't fired in
-  the last 15 minutes, the run starts the next one itself about 5 minutes later.
-  When the timer works again, this stops on its own, so runs never double up.
+- **A self-restart:** at the end of each run, the run waits about 4 minutes and
+  starts the next one itself, unless another run of that account is already
+  waiting or running. Only one run per account can run at a time, and the script
+  skips an ask that would come less than about 2 minutes after the last one, so
+  runs never double up.
 - **The watchdog** (`watchdog.yml`, every hour) checks both accounts. It starts a
   run for any account that hasn't had one in 20 minutes, and switches an account
   back on if GitHub paused it for inactivity. It leaves alone an account that
