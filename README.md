@@ -14,7 +14,7 @@ survives network errors, and checks before every try so it never makes two serve
 > Oracle's free ARM limit is now **2 OCPU and 12 GB RAM in total** per account
 > (changed in 2026, see Oracle's "Always Free Resources" page), plus **200 GB**
 > of disk in total. No script can force Oracle to have capacity; this one just
-> keeps asking every few minutes, day and night, which is what usually works.
+> keeps asking about once a minute, day and night, which is what usually works.
 
 ---
 
@@ -75,7 +75,7 @@ Optional extras:
 fingerprint in the preview must match the key you downloaded with it.
 
 **Two accounts, two separate workflows.** `claim-account1` uses only the `_1`
-secrets and `claim-account2` only the `_2` secrets. Each runs every 5 minutes in
+secrets and `claim-account2` only the `_2` secrets. Each asks about once a minute in
 its own home region and asks for exactly **2 OCPU / 12 GB on Ubuntu 24.04 (ARM)**,
 nothing smaller. When one gets its server, only that workflow switches off; the
 other keeps going. Using just one account? Leave the other's secrets out and
@@ -98,9 +98,10 @@ and `OCI_KEY_1` there, and disables `claim-account2` in their copy.
    creates it). A red run names the exact secret or
    setting to fix.
 3. Then click **Run workflow** again on each, without the tick. From now on both
-   run by themselves every 5 minutes (GitHub sometimes starts scheduled jobs a
-   few minutes late). Each run asks Oracle once. If Oracle says "too many
-   requests", the next runs pause for about 8 minutes so the account isn't blocked.
+   run by themselves. Each run keeps asking Oracle for about 50 minutes, a try
+   about every 60 seconds, then starts the next run. If Oracle says "too many
+   requests", the next try waits 90 seconds, then 120, 180, 240 and at most 300
+   if it keeps happening; the first normal answer goes straight back to 60.
 
 ## How to tell it's working
 
@@ -140,7 +141,7 @@ every run uses, Oracle's own capacity report for 2 OCPU / 12 GB in each fault
 domain, and Oracle's answers to two deliberately wrong requests (a shape and an
 image that don't exist), which come back as errors other than "out of capacity".
 It sends two launch requests a minute apart, so the next normal try may get a
-"too many requests" answer and pause about 8 minutes. Use it now and then, not
+"too many requests" answer and wait a little longer. Use it now and then, not
 on a schedule.
 
 ## It keeps going on its own
@@ -149,22 +150,22 @@ Each account works toward one goal: one free 2 OCPU / 12 GB Ubuntu server that
 Oracle shows as running. Until it sees that, it keeps going. These keep it running
 without you:
 
-- **The 5-minute timer** on each account's workflow. GitHub's timer is sometimes
-  late, and on some new repos it takes hours to start.
-- **A self-restart:** at the end of each run, the run waits about 4 minutes and
-  starts the next one itself, unless another run of that account is already
-  waiting or running. Only one run per account can run at a time, and the script
-  skips an ask that would come less than about 2 minutes after the last one, so
-  runs never double up.
+- **An hourly timer** on each account's workflow, as a backup only. GitHub's timer
+  is sometimes late, and on some new repos it takes hours to start.
+- **A self-restart:** each run keeps trying for about 50 minutes, then starts the
+  next run itself, unless another run of that account is already waiting or
+  running. Only one run per account can run at a time, and a new run waits until
+  at least 45 seconds have passed since the last ask (longer after "too many
+  requests"), so the pace holds across runs.
 - **The watchdog** (`watchdog.yml`, every hour) checks both accounts. It starts a
-  run for any account that hasn't had one in 20 minutes, and switches an account
+  run for any account that hasn't had one in 70 minutes, and switches an account
   back on if GitHub paused it for inactivity. It leaves alone an account that
   switched itself off because its server exists. If the repo has had no commit
   for 45 days, it makes one tiny "keep-alive" commit, because GitHub pauses
   timers in public repos after 60 quiet days. Once both servers exist, it
   switches itself off.
 - **The accounts watch each other:** every run also checks the other account and
-  the watchdog. If the other account has had no run for 20 minutes, or the
+  the watchdog. If the other account has had no run for 70 minutes, or the
   watchdog none for 90 minutes, it starts them. It only starts runs; the two
   accounts never share secrets or settings.
 
@@ -218,9 +219,9 @@ Anyone who guesses the topic can read it, so make it hard to guess.
 To test alerts on your own computer: fill the alert lines in `settings.ini`
 and run `python3 oci_a1_claim.py --test-alert`. (Don't commit them to a public repo.)
 
-## Option B: an always-on Linux machine (tries every 3 to 4 minutes)
+## Option B: an always-on Linux machine (tries about every 60 seconds)
 
-Faster than GitHub's 5 minutes, but it needs a Linux machine that stays on
+Same pace as GitHub, but it needs a Linux machine that stays on
 (for example a free AMD micro instance you already have in Oracle). Run only
 one option at a time.
 
@@ -263,7 +264,7 @@ Status is also in `a1-claim-data/state.json` and `a1-claim-data/claim.log`.
 | `rate limited (429)` | Normal. It waits longer and carries on. |
 | `Secret OCI_KEY_1 is missing` or `is not a private key` | Paste the whole `.pem` private key (with the BEGIN and END lines) into that secret. |
 | `OCI_CONFIG_1 has no 'tenancy=' line` | Copy the Configuration file preview again so each setting is on its own line. |
-| A run is marked failed (red) | That account has a settings problem. It keeps retrying every 5 minutes, and the alert repeats about once an hour, until you fix the secret the log names. GitHub also emails you about failed runs. |
+| A run is marked failed (red) | That account has a settings problem. It keeps checking, and the alert repeats about once an hour, until you fix the secret the log names. GitHub also emails you about failed runs. |
 | Scheduled runs stopped after weeks | The watchdog handles this. If the watchdog itself was paused, open Actions > watchdog > Enable workflow. |
 
 ## Settings you can change (`settings.ini`)
@@ -273,9 +274,11 @@ Status is also in `a1-claim-data/state.json` and `a1-claim-data/claim.log`.
   lowers it automatically if other disks already use part of the 200 GB.
 - `image_os_version = 24.04`: each run looks up the newest Canonical Ubuntu 24.04
   aarch64 image in that account's own region, so no image OCID is hard-coded.
-- `interval_seconds = 210` (about 3 to 4 minutes with the random extra) is the
-  pause between tries on Option B. `rate_limit_wait_seconds = 480` (about 7 to 9
-  minutes) is the pause after "too many requests", on both options.
+- `interval_seconds = 60` is the pause between tries, with up to 10% random extra.
+  `rate_limit_steps = 90, 120, 180, 240, 300` are the waits after the 1st, 2nd,
+  3rd, 4th and later "too many requests" in a row; the first normal answer goes
+  straight back to `interval_seconds`. `min_gap_seconds = 45` is the shortest gap
+  between two asks, also across runs.
 
 ---
 
@@ -284,7 +287,7 @@ Status is also in `a1-claim-data/state.json` and `a1-claim-data/claim.log`.
 | Situation | What it does |
 |---|---|
 | Out of host capacity (500) | Normal. Tries every AD, then again next pass. |
-| Too many requests (429) | Pauses about 7 to 9 minutes (random, so it isn't regular), across GitHub runs too. If it happens again, the pause doubles, up to 30 minutes. |
+| Too many requests (429) | Waits 90 seconds, then 120, 180, 240 and at most 300 if it keeps happening, across GitHub runs too. The first normal answer goes straight back to 60 seconds. |
 | 5xx or "internal error" | Treated like no capacity: tries again on the next AD. |
 | Missing or wrongly pasted secret | Caught before Oracle is even called, with the secret's name and a plain fix. |
 | Network drop or timeout | Re-checks whether the server got created anyway, then retries. |
@@ -293,7 +296,7 @@ Status is also in `a1-claim-data/state.json` and `a1-claim-data/claim.log`.
 | LimitExceeded | Re-checks for an existing server; if none, keeps retrying. |
 | No public network | Creates one free network (VCN, internet gateway, route, public subnet) once, named `a1-claim-...`, and reuses it on every later run. |
 | Oracle busy (429 or 5xx) before trying | Counts as "still trying", not as a fault. |
-| Bad key, wrong region | Logs exactly what to fix, alerts about once an hour, keeps retrying: every few minutes at first, then every 30 minutes after three runs in a row with the same problem. |
+| Bad key, wrong region | Logs exactly what to fix, alerts about once an hour, keeps retrying: about once an hour at first, then every 30 minutes after three runs in a row with the same problem. |
 | A server already exists | Never creates a second one; reports it and switches that account off once it is past "being set up". |
 | Two copies start at once | A lock file lets only one run (Option B). GitHub's concurrency setting does the same. |
 

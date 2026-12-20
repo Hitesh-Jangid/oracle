@@ -10,7 +10,7 @@ Why this works better than a browser-based retry:
     API keys do not expire and there is no login session, so it never logs out.
   * It cycles through every availability domain (AD) in your home region and
     through a list of sizes (default 2 OCPU/12 GB, then 1 OCPU/6 GB).
-  * It retries every ~60 s with random jitter, backs off on rate limits (429),
+  * It retries every ~60 s with a little jitter, waits longer after each rate limit (429),
     survives network errors, and re-checks before every attempt so it never
     creates two instances.
 
@@ -138,6 +138,8 @@ def load_settings(path):
         "gap": float(get("retry", "seconds_between_attempts", "5") or 5),
         "max_backoff": float(get("retry", "max_backoff_seconds", "900") or 900),
         "ratelimit_wait": float(get("retry", "rate_limit_wait_seconds", "480") or 480),
+        "rl_steps": [float(x) for x in (get("retry", "rate_limit_steps", "") or "90,120,180,240,300")
+                     .replace(" ", "").split(",") if x],
         "key_bucket": get("general", "key_bucket", "a1-claim-keys"),
         "ssh_private_key_file": os.path.expanduser(os.environ.get("A1_SSH_PRIVATE_KEY_FILE", "")),
         "tg_token": get("alert", "telegram_bot_token"),
@@ -599,6 +601,12 @@ def try_launch(o, s, plan, ad, ocpus, mem):
                                      retry_strategy=NO_RETRY).data
 
 
+def rl_wait(s, streak):
+    """Wait after the given number of "too many requests" answers in a row."""
+    steps = s.get("rl_steps") or [s["ratelimit_wait"]]
+    return steps[min(max(streak, 1), len(steps)) - 1]
+
+
 def _goal(confirmed):
     """Map report_existing's answer to a pass result."""
     return {True: "claimed", False: "provisioning", None: "capacity"}[confirmed]
@@ -801,16 +809,31 @@ def run(s, once=False, check=False, duration_min=0.0):
                       "%.0f minutes instead of every few minutes, so Oracle isn't asked needlessly. "
                       "Last problem: %s", streak, mins, c.get("last_config_error", "-"))
             write_summary(s, "needs_fix", fix=c.get("last_config_error", "see the log of an earlier run"))
+            if duration_min > 0:
+                # A looping run waits out the rest of that time here, so runs don't spin.
+                end = time.time() + min(s["config_retry"] - since, duration_min * 60)
+                while time.time() < end and not _stop:
+                    time.sleep(1)
             return 2
         # Two runs can start close together (a late timed run plus a self-started one).
         # Keep the gap between asks to at least ~60% of the normal wait, so the pacing holds.
-        gap = time.time() - float(load_counters(s).get("last_ask_ts", 0) or 0)
+        c = load_counters(s)
+        gap = time.time() - float(c.get("last_ask_ts", 0) or 0)
+        streak0 = int(c.get("rl_streak", 0) or 0)
         min_gap = s["min_gap"] if s.get("min_gap", -1) >= 0 else s["interval"] * 0.6
-        if 0 <= gap < min_gap:
-            log.info("The last ask was only %.0f seconds ago, so this run skips asking to keep the "
-                     "normal pace. The next run will ask.", gap)
-            write_summary(s, "trying", new_stats(), load_counters(s), o.region)
-            return 0
+        need = rl_wait(s, streak0) if streak0 > 0 else min_gap
+        if 0 <= gap < need:
+            if duration_min > 0:
+                log.info("The last ask was %.0f seconds ago, so this run waits %.0f seconds before "
+                         "its first try to keep the pace.", gap, need - gap)
+                end = time.time() + (need - gap)
+                while time.time() < end and not _stop:
+                    time.sleep(1)
+            else:
+                log.info("The last ask was only %.0f seconds ago, so this run skips asking to keep the "
+                         "normal pace. The next run will ask.", gap)
+                write_summary(s, "trying", new_stats(), load_counters(s), o.region)
+                return 0
     plan = prepare(o, s, check=check)
     if check:
         insts = existing_a1(o, plan["compartment"])
@@ -821,6 +844,7 @@ def run(s, once=False, check=False, duration_min=0.0):
 
     stats = new_stats()
     backoff = 0.0
+    rl_streak = int(load_counters(s).get("rl_streak", 0) or 0)
     passes = 0
     started = time.time()
     budget = duration_min * 60
@@ -846,12 +870,14 @@ def run(s, once=False, check=False, duration_min=0.0):
             stats["last_error"] = f"network: {type(e).__name__}"
             result = "error"
 
+        if result not in ("ratelimited", "error"):
+            rl_streak = 0   # a normal answer from Oracle ends a "too many requests" streak
         if result == "claimed":
-            totals = save_counters(s, stats, config_error_streak=0)
+            totals = save_counters(s, stats, config_error_streak=0, rl_streak=0)
             write_summary(s, "claimed", stats, totals, o.region)
             return 0
         if result == "provisioning" and once:
-            totals = save_counters(s, stats, config_error_streak=0)
+            totals = save_counters(s, stats, config_error_streak=0, rl_streak=0)
             write_summary(s, "provisioning", stats, totals, o.region)
             return 0
 
@@ -860,14 +886,18 @@ def run(s, once=False, check=False, duration_min=0.0):
                     running_hours=round((time.time() - started) / 3600, 2))
 
         if result == "ratelimited":
-            backoff = min(max(s["max_backoff"], s["ratelimit_wait"]),
-                          max(s["ratelimit_wait"], backoff * 2 or s["ratelimit_wait"]))
-            wait = backoff
+            # Each "too many requests" in a row waits a step longer (90, 120, 180, 240,
+            # then 300 s at most); the first normal answer goes straight back to 60 s.
+            rl_streak += 1
+            wait = rl_wait(s, rl_streak)
+            log.info("Too many requests %d time(s) in a row. Next try in about %.0f s.",
+                     rl_streak, wait)
         elif result == "error":
             wait = min(s["max_backoff"], max(s["interval"], backoff or s["interval"]) * 1.5)
             backoff = wait
         else:
             backoff = 0.0
+            rl_streak = 0
             wait = s["interval"]
         wait *= random.uniform(1 - s["jitter"], 1 + s["jitter"])
 
@@ -875,11 +905,8 @@ def run(s, once=False, check=False, duration_min=0.0):
             elapsed = time.time() - started
             # One pass only, or the time budget is used up, or Oracle asked us to slow
             # down: end this run and let the next scheduled run carry on.
-            if budget <= 0 or result == "ratelimited" or elapsed + wait > budget:
-                extra = {}
-                if result == "ratelimited":
-                    extra["cooldown_until"] = time.time() + s["ratelimit_wait"] * random.uniform(0.88, 1.12)
-                totals = save_counters(s, stats, config_error_streak=0, **extra)
+            if budget <= 0 or elapsed + wait > budget:
+                totals = save_counters(s, stats, config_error_streak=0, rl_streak=rl_streak)
                 log.info("Run finished (%s): %d attempts this run, %s in total.", result,
                          stats["attempts"], totals.get("total_attempts"))
                 write_summary(s, "trying", stats, totals, o.region)
@@ -898,6 +925,8 @@ def run(s, once=False, check=False, duration_min=0.0):
         while time.time() < sleep_until and not _stop:
             time.sleep(1)
     log.info("Stopped by signal.")
+    if once:
+        save_counters(s, stats, rl_streak=rl_streak)
     return 0
 
 
@@ -944,12 +973,28 @@ def main():
         gha_note("error", f"Needs a fix: {e}")
         write_summary(s, "needs_fix", fix=str(e))
         write_state(s, claimed=False, stopped_reason=str(e))
+        streak = 0
         if not args.check:
             c = load_counters(s)
-            save_counters(s, new_stats(), config_error_streak=int(c.get("config_error_streak", 0) or 0) + 1,
-                          last_config_error_ts=time.time(), last_config_error=str(e)[:300])
-        if s["error_alerts"].lower() in ("yes", "true", "1"):
+            streak = int(c.get("config_error_streak", 0) or 0) + 1
+            extra = {}
+            # Alert at most about once an hour, however often runs start.
+            due = time.time() - float(c.get("last_fix_alert_ts", 0) or 0) > 3000
+            if due and s["error_alerts"].lower() in ("yes", "true", "1"):
+                send_alert(s, "Oracle A1 claimer needs a fix",
+                           f"It keeps retrying, but this must be fixed first:\n{e}")
+                extra["last_fix_alert_ts"] = time.time()
+            save_counters(s, new_stats(), config_error_streak=streak,
+                          last_config_error_ts=time.time(), last_config_error=str(e)[:300], **extra)
+        elif s["error_alerts"].lower() in ("yes", "true", "1"):
             send_alert(s, "Oracle A1 claimer needs a fix", f"It keeps retrying, but this must be fixed first:\n{e}")
+        if args.once and args.duration_minutes > 0 and not args.check:
+            # A looping run waits a while before ending, so failing runs don't spin.
+            hold = min(args.duration_minutes * 60, 300 if streak < 3 else s["config_retry"])
+            log.info("Waiting %.0f minutes before the next check.", hold / 60)
+            end = time.time() + hold
+            while time.time() < end and not _stop:
+                time.sleep(1)
         return 2
     except oci.exceptions.ServiceError as e:
         if e.status == 429 or e.status >= 500:

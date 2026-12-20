@@ -1,5 +1,5 @@
 # Watchdog: checks both account workflows every hour and keeps them going.
-# - Restarts an account whose runs have stopped (no run in the last 20 minutes).
+# - Restarts an account whose runs have stopped (no run in the last 70 minutes).
 # - Switches back on an account that GitHub paused for inactivity.
 # - Leaves alone an account that switched itself off because its server exists.
 # - Makes one small commit if the repo has had no commit for 45 days, because
@@ -50,7 +50,7 @@ jobs:
                 gh api -X PUT "$WF/enable" >/dev/null 2>&1 || true   # harmless; keeps it marked as in use
                 last=$(gh api "$WF/runs?per_page=1" --jq '.workflow_runs[0].created_at // ""' 2>/dev/null || echo "")
                 age=999999; [ -n "$last" ] && age=$(( now - $(date -u -d "$last" +%s) ))
-                if [ "$age" -gt 1200 ]; then
+                if [ "$age" -gt 4200 ]; then
                   gh api -X POST "$WF/dispatches" -f ref="$BRANCH" -F 'inputs[check_only]=false' \
                     && msg="had no run for $((age / 60)) minutes. Started a new one." \
                     || msg="had no run for $((age / 60)) minutes, and starting one failed."

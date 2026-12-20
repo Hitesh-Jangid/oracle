@@ -1,7 +1,8 @@
 # Account 2: keeps trying to create one free Oracle ARM server
 # (VM.Standard.A1.Flex, 2 OCPU / 12 GB, Ubuntu 24.04 aarch64) in Account 2's
-# home region. Runs in GitHub's cloud every 5 minutes; each run asks once, and
-# waits about 8 minutes after a "too many requests" reply. It never gives up on its own. When Account 2's server exists,
+# home region. Runs in GitHub's cloud: each run keeps asking for about 50 minutes, a try
+# every ~60 seconds, waiting 90, 120, 180, 240 and at most 300 seconds after each
+# "too many requests" reply in a row, then starts the next run. It never gives up on its own. When Account 2's server exists,
 # this workflow switches only itself off. Account 1 is never affected.
 #
 # Secrets for Account 2 (repo Settings > Secrets and variables > Actions):
@@ -15,7 +16,7 @@ name: claim-account2
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "41 * * * *"   # backup only; each run starts the next one itself
   workflow_dispatch:
     inputs:
       check_only:
@@ -34,7 +35,7 @@ concurrency:
 jobs:
   claim:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 65
     env:
       ACCOUNT: "Account 2"
     steps:
@@ -92,7 +93,7 @@ jobs:
 
       - name: Try to create Account 2's server
         id: claim
-        timeout-minutes: 9
+        timeout-minutes: 56
         env:
           A1_LABEL: Account 2
           A1_SSH_KEY_FILE: ~/.ssh/id.pub
@@ -101,11 +102,13 @@ jobs:
           A1_NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           CHECK_ONLY: ${{ inputs.check_only }}
         run: |
-          # "Needs a fix" alerts at most about once an hour; a "still trying" alert once a day (03:00 UTC).
-          M=$(date -u +%M); H=$(date -u +%H)
-          if [ "$M" -lt 5 ]; then export A1_ERROR_ALERTS=yes; else export A1_ERROR_ALERTS=no; fi
-          if [ "$H" = "03" ] && [ "$M" -lt 5 ]; then export A1_HEARTBEAT=yes; fi
-          if [ "$CHECK_ONLY" = "true" ]; then MODE="--check"; else MODE="--once"; fi
+          # Each run keeps trying for about 50 minutes: a try every ~60 s, a longer wait after
+          # each "too many requests" in a row, back to 60 s after a normal answer.
+          # Runs are about an hour apart, so a "needs a fix" alert comes at most about once an
+          # hour, and a "still trying" alert about once a day (the run that ends in the 03 UTC hour).
+          export A1_ERROR_ALERTS=yes
+          if [ "$(date -u +%H)" = "03" ]; then export A1_HEARTBEAT=yes; fi
+          if [ "$CHECK_ONLY" = "true" ]; then MODE="--check"; else MODE="--once --duration-minutes 50"; fi
           set +e
           python oci_a1_claim.py --settings settings.ini $MODE
           code=$?
@@ -147,7 +150,7 @@ jobs:
       - name: Mark the run as failed if something needs fixing
         if: steps.claim.outputs.code != '0'
         run: |
-          echo "::error title=$ACCOUNT needs a fix::See the summary and log above. It keeps retrying every 5 minutes until fixed."
+          echo "::error title=$ACCOUNT needs a fix::See the summary and log above. It keeps checking until fixed."
           exit 1
 
       # GitHub's 5-minute timer is often late or doesn't start at all, so each run
@@ -162,10 +165,11 @@ jobs:
           THIS_RUN: ${{ github.run_id }}
         run: |
           WF="repos/$REPO/actions/workflows/claim-account2.yml"
-          # Wait the normal gap between asks, then start the next run, unless another run of
-          # this account is already waiting or running (for example one from GitHub's timer).
-          # Only a run that is really waiting counts, so a cancelled timed run never breaks the chain.
-          sleep $(( 220 + RANDOM % 40 ))
+          # The run above already kept the pace; the next run waits for the gap itself if needed.
+          # Start it unless another run of this account is already waiting or running (for example
+          # one from GitHub's timer). Only a run that is really waiting counts, so a cancelled
+          # timed run never breaks the chain.
+          sleep 5
           state=$(gh api "$WF" --jq .state || echo "")
           if [ "$state" != "active" ]; then echo "Workflow is $state, so not starting another run."; exit 0; fi
           others=0
@@ -179,7 +183,7 @@ jobs:
             && echo "Next run started." || echo "::warning::Could not start the next run; the timer or the watchdog will."
 
       # The two accounts and the watchdog look after each other: if the other account's
-      # runs have stopped for 20 minutes, or the watchdog hasn't run for 90 minutes,
+      # runs have stopped for 70 minutes, or the watchdog hasn't run for 90 minutes,
       # this run starts them again. It only starts runs; it never shares any settings.
       - name: Check on the other account and the watchdog
         if: always() && inputs.check_only != true
@@ -212,5 +216,5 @@ jobs:
               echo "$1 ran $((age/60)) min ago. Fine."
             fi
           }
-          revive claim-account1.yml 1200
+          revive claim-account1.yml 4200
           revive watchdog.yml 5400
