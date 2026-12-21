@@ -10,7 +10,7 @@ Why this works better than a browser-based retry:
     API keys do not expire and there is no login session, so it never logs out.
   * It cycles through every availability domain (AD) in your home region and
     through a list of sizes (default 2 OCPU/12 GB, then 1 OCPU/6 GB).
-  * It retries every ~60 s with a little jitter, waits longer after each rate limit (429),
+  * It retries every ~90 s with a little jitter, waits longer after each rate limit (429),
     survives network errors, and re-checks before every attempt so it never
     creates two instances.
 
@@ -130,7 +130,7 @@ def load_settings(path):
         "shapes": shapes,
         "boot_gb": int(get("instance", "boot_volume_gb", "50") or 50),
         "ads": [a.strip() for a in get("instance", "availability_domains").split(",") if a.strip()],
-        "interval": float(get("retry", "interval_seconds", "60") or 60),
+        "interval": float(get("retry", "interval_seconds", "90") or 90),
         "min_gap": float(get("retry", "min_gap_seconds", "") or -1),
         "running_wait": float(get("retry", "running_wait_seconds", "240") or 240),
         "config_retry": float(get("retry", "settings_error_retry_seconds", "1800") or 1800),
@@ -887,7 +887,7 @@ def run(s, once=False, check=False, duration_min=0.0):
 
         if result == "ratelimited":
             # Each "too many requests" in a row waits a step longer (90, 120, 180, 240,
-            # then 300 s at most); the first normal answer goes straight back to 60 s.
+            # then 300 s at most); the first normal answer goes straight back to the normal pace.
             rl_streak += 1
             wait = rl_wait(s, rl_streak)
             log.info("Too many requests %d time(s) in a row. Next try in about %.0f s.",

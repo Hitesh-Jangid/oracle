@@ -1,7 +1,7 @@
 # Account 2: keeps trying to create one free Oracle ARM server
 # (VM.Standard.A1.Flex, 2 OCPU / 12 GB, Ubuntu 24.04 aarch64) in Account 2's
 # home region. Runs in GitHub's cloud: each run keeps asking for about 50 minutes, a try
-# every ~60 seconds, waiting 90, 120, 180, 240 and at most 300 seconds after each
+# every ~90 seconds, waiting 90, 120, 180, 240 and at most 300 seconds after each
 # "too many requests" reply in a row, then starts the next run. It never gives up on its own. When Account 2's server exists,
 # this workflow switches only itself off. Account 1 is never affected.
 #
@@ -102,8 +102,8 @@ jobs:
           A1_NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           CHECK_ONLY: ${{ inputs.check_only }}
         run: |
-          # Each run keeps trying for about 50 minutes: a try every ~60 s, a longer wait after
-          # each "too many requests" in a row, back to 60 s after a normal answer.
+          # Each run keeps trying for about 50 minutes: a try every ~90 s, a longer wait after
+          # each "too many requests" in a row, back to 90 s after a normal answer.
           # Runs are about an hour apart, so a "needs a fix" alert comes at most about once an
           # hour, and a "still trying" alert about once a day (the run that ends in the 03 UTC hour).
           export A1_ERROR_ALERTS=yes

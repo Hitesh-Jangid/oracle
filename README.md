@@ -14,7 +14,7 @@ survives network errors, and checks before every try so it never makes two serve
 > Oracle's free ARM limit is now **2 OCPU and 12 GB RAM in total** per account
 > (changed in 2026, see Oracle's "Always Free Resources" page), plus **200 GB**
 > of disk in total. No script can force Oracle to have capacity; this one just
-> keeps asking about once a minute, day and night, which is what usually works.
+> keeps asking about every 90 seconds, day and night, which is what usually works.
 
 ---
 
@@ -75,7 +75,7 @@ Optional extras:
 fingerprint in the preview must match the key you downloaded with it.
 
 **Two accounts, two separate workflows.** `claim-account1` uses only the `_1`
-secrets and `claim-account2` only the `_2` secrets. Each asks about once a minute in
+secrets and `claim-account2` only the `_2` secrets. Each asks about every 90 seconds in
 its own home region and asks for exactly **2 OCPU / 12 GB on Ubuntu 24.04 (ARM)**,
 nothing smaller. When one gets its server, only that workflow switches off; the
 other keeps going. Using just one account? Leave the other's secrets out and
@@ -99,9 +99,9 @@ and `OCI_KEY_1` there, and disables `claim-account2` in their copy.
    setting to fix.
 3. Then click **Run workflow** again on each, without the tick. From now on both
    run by themselves. Each run keeps asking Oracle for about 50 minutes, a try
-   about every 60 seconds, then starts the next run. If Oracle says "too many
+   about every 90 seconds, then starts the next run. If Oracle says "too many
    requests", the next try waits 90 seconds, then 120, 180, 240 and at most 300
-   if it keeps happening; the first normal answer goes straight back to 60.
+   if it keeps happening; the first normal answer goes straight back to 90.
 
 ## How to tell it's working
 
@@ -155,7 +155,7 @@ without you:
 - **A self-restart:** each run keeps trying for about 50 minutes, then starts the
   next run itself, unless another run of that account is already waiting or
   running. Only one run per account can run at a time, and a new run waits until
-  at least 45 seconds have passed since the last ask (longer after "too many
+  at least 70 seconds have passed since the last ask (longer after "too many
   requests"), so the pace holds across runs.
 - **The watchdog** (`watchdog.yml`, every hour) checks both accounts. It starts a
   run for any account that hasn't had one in 70 minutes, and switches an account
@@ -219,7 +219,7 @@ Anyone who guesses the topic can read it, so make it hard to guess.
 To test alerts on your own computer: fill the alert lines in `settings.ini`
 and run `python3 oci_a1_claim.py --test-alert`. (Don't commit them to a public repo.)
 
-## Option B: an always-on Linux machine (tries about every 60 seconds)
+## Option B: an always-on Linux machine (tries about every 90 seconds)
 
 Same pace as GitHub, but it needs a Linux machine that stays on
 (for example a free AMD micro instance you already have in Oracle). Run only
@@ -274,10 +274,10 @@ Status is also in `a1-claim-data/state.json` and `a1-claim-data/claim.log`.
   lowers it automatically if other disks already use part of the 200 GB.
 - `image_os_version = 24.04`: each run looks up the newest Canonical Ubuntu 24.04
   aarch64 image in that account's own region, so no image OCID is hard-coded.
-- `interval_seconds = 60` is the pause between tries, with up to 10% random extra.
+- `interval_seconds = 90` is the pause between tries, with up to 10% random extra.
   `rate_limit_steps = 90, 120, 180, 240, 300` are the waits after the 1st, 2nd,
   3rd, 4th and later "too many requests" in a row; the first normal answer goes
-  straight back to `interval_seconds`. `min_gap_seconds = 45` is the shortest gap
+  straight back to `interval_seconds`. `min_gap_seconds = 70` is the shortest gap
   between two asks, also across runs.
 
 ---
@@ -287,7 +287,7 @@ Status is also in `a1-claim-data/state.json` and `a1-claim-data/claim.log`.
 | Situation | What it does |
 |---|---|
 | Out of host capacity (500) | Normal. Tries every AD, then again next pass. |
-| Too many requests (429) | Waits 90 seconds, then 120, 180, 240 and at most 300 if it keeps happening, across GitHub runs too. The first normal answer goes straight back to 60 seconds. |
+| Too many requests (429) | Waits 90 seconds, then 120, 180, 240 and at most 300 if it keeps happening, across GitHub runs too. The first normal answer goes straight back to 90 seconds. |
 | 5xx or "internal error" | Treated like no capacity: tries again on the next AD. |
 | Missing or wrongly pasted secret | Caught before Oracle is even called, with the secret's name and a plain fix. |
 | Network drop or timeout | Re-checks whether the server got created anyway, then retries. |
