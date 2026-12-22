@@ -158,7 +158,8 @@ without you:
   at least 70 seconds have passed since the last ask (longer after "too many
   requests"), so the pace holds across runs.
 - **The watchdog** (`watchdog.yml`, every hour) checks both accounts. It starts a
-  run for any account that hasn't had one in 70 minutes, and switches an account
+  run for an account only when none of its runs is going or waiting and the last
+  one ended more than 15 minutes ago, and switches an account
   back on if GitHub paused it for inactivity. It leaves alone an account that
   switched itself off because its server exists. If the repo has had no commit
   for 45 days, it makes one tiny "keep-alive" commit, because GitHub pauses

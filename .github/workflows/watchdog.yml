@@ -1,5 +1,6 @@
 # Watchdog: checks both account workflows every hour and keeps them going.
-# - Restarts an account whose runs have stopped (no run in the last 70 minutes).
+# - Restarts an account only when none of its runs is going or waiting and the
+#   last one ended more than 15 minutes ago.
 # - Switches back on an account that GitHub paused for inactivity.
 # - Leaves alone an account that switched itself off because its server exists.
 # - Makes one small commit if the repo has had no commit for 45 days, because
@@ -48,14 +49,32 @@ jobs:
                 ;;
               active)
                 gh api -X PUT "$WF/enable" >/dev/null 2>&1 || true   # harmless; keeps it marked as in use
-                last=$(gh api "$WF/runs?per_page=1" --jq '.workflow_runs[0].created_at // ""' 2>/dev/null || echo "")
-                age=999999; [ -n "$last" ] && age=$(( now - $(date -u -d "$last" +%s) ))
-                if [ "$age" -gt 4200 ]; then
-                  gh api -X POST "$WF/dispatches" -f ref="$BRANCH" -F 'inputs[check_only]=false' \
-                    && msg="had no run for $((age / 60)) minutes. Started a new one." \
-                    || msg="had no run for $((age / 60)) minutes, and starting one failed."
+                # First look for a run of this account that is running or waiting to run.
+                # Only when there is none does the watchdog start one.
+                busy=0; busy_state=""
+                for st in in_progress queued waiting pending requested; do
+                  c=$(gh api "$WF/runs?status=$st&per_page=1" --jq '.total_count' 2>/dev/null || echo 0)
+                  case "$c" in ""|*[!0-9]*) c=0 ;; esac
+                  if [ "$c" -gt 0 ]; then busy=$c; busy_state=$st; break; fi
+                done
+                if [ "$busy" -gt 0 ]; then
+                  if [ "$busy_state" = "in_progress" ]; then
+                    msg="running normally (a run is going now)."
+                  else
+                    msg="running normally (a run is $busy_state, waiting to start)."
+                  fi
                 else
-                  msg="running normally (last run $((age / 60)) minutes ago)."
+                  # Nothing running or waiting. Each run starts the next one within a couple of
+                  # minutes, so if the last run ended more than 15 minutes ago, the chain stopped.
+                  ended=$(gh api "$WF/runs?per_page=1" --jq '.workflow_runs[0].updated_at // ""' 2>/dev/null || echo "")
+                  age=999999; [ -n "$ended" ] && age=$(( now - $(date -u -d "$ended" +%s) ))
+                  if [ "$age" -gt 900 ]; then
+                    gh api -X POST "$WF/dispatches" -f ref="$BRANCH" -F 'inputs[check_only]=false' \
+                      && msg="had no run going for $((age / 60)) minutes. Started a new one." \
+                      || msg="had no run going for $((age / 60)) minutes, and starting one failed."
+                  else
+                    msg="between runs (last one ended $((age / 60)) minutes ago); the next starts by itself."
+                  fi
                 fi
                 ;;
               *) msg="not found ($state)." ;;
